@@ -2,15 +2,18 @@
 
 import { rm } from "node:fs/promises";
 import path from "node:path";
+import { SonarApiError, SonarClient } from "../adapters/sonar-client.ts";
 import { ConfigError, loadConfig, type ConfigOverrides } from "../config/load-config.ts";
 import { CheckpointError } from "../engine/checkpoint-saver.ts";
 import { resumeShiftWorkflow, runShiftWorkflow } from "../engine/workflow.ts";
+import { SonarScout } from "../scouts/sonar-scout.ts";
 import { IdempotencyLedger } from "../state/ledger.ts";
 import {
   WORK_ITEM_SEVERITIES,
   WORK_ITEM_SOURCES,
   WORK_ITEM_TYPES,
   createWorkItem,
+  type NewWorkItemInput,
 } from "../state/work-item.ts";
 import { WorkQueue } from "../state/work-queue.ts";
 import { atomicWriteFile } from "../utils/atomic-fs.ts";
@@ -28,14 +31,18 @@ Commands:
   doctor            Validate Node.js version, configuration, and writable state directory
   dry-run           Run the stubbed crash-safe workflow end-to-end without API credentials
   resume <id>       Resume a saved workflow checkpoint by thread ID
+  scan              Scan SonarQube Cloud for open issues and quality gate status (read-only by default)
 
 Options:
-  --dry-run         Allow missing API credentials during validation
-  --thread-id <id>  Thread ID for dry-run (default: demo-<timestamp>)
-  --state-dir <dir> Override state directory path
-  --runs-dir <dir>  Override runs directory path
-  -v, --version     Print CLI version
-  -h, --help        Show this help message
+  --dry-run            Allow missing API credentials during validation
+  --thread-id <id>     Thread ID for dry-run (default: demo-<timestamp>)
+  --project-key <key>  SonarQube project key for scan (defaults to TARGET_SONAR_PROJECT_KEY)
+  --branch <name>      Optional branch name for scan
+  --enqueue            Persist discovered scan issues into the local work queue
+  --state-dir <dir>    Override state directory path
+  --runs-dir <dir>     Override runs directory path
+  -v, --version        Print CLI version
+  -h, --help           Show this help message
 `;
 
 function isNodeVersionSupported(versionString: string): boolean {
@@ -229,6 +236,128 @@ async function runResumeCommand(argv: string[]): Promise<number> {
   }
 }
 
+function summarizeDiscoveredItems(items: readonly NewWorkItemInput[]): {
+  bySeverity: Record<string, number>;
+  byType: Record<string, number>;
+} {
+  const bySeverity: Record<string, number> = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+  };
+  const byType: Record<string, number> = {
+    security: 0,
+    reliability: 0,
+    maintainability: 0,
+  };
+
+  for (const item of items) {
+    bySeverity[item.severity] = (bySeverity[item.severity] ?? 0) + 1;
+    byType[item.type] = (byType[item.type] ?? 0) + 1;
+  }
+
+  return { bySeverity, byType };
+}
+
+async function runScanCommand(argv: string[]): Promise<number> {
+  const stateDirFlag = getFlagValue(argv, "--state-dir");
+  const projectKeyFlag = getFlagValue(argv, "--project-key");
+  const branchFlag = getFlagValue(argv, "--branch");
+  const shouldEnqueue = argv.includes("--enqueue");
+
+  const overrides: ConfigOverrides = { dryRun: true };
+  if (stateDirFlag !== undefined) {
+    overrides.stateDir = stateDirFlag;
+  }
+
+  let config;
+  try {
+    config = await loadConfig({ cliOverrides: overrides });
+  } catch (error: unknown) {
+    if (error instanceof ConfigError) {
+      console.error(`Configuration error (${error.field}): ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+
+  if (config.sonarToken === null) {
+    console.error("Missing required SONAR_TOKEN. Set SONAR_TOKEN in your environment or .env file.");
+    return 1;
+  }
+
+  const projectKey = (projectKeyFlag ?? config.targetSonarProjectKey).trim();
+  if (projectKey.length === 0) {
+    console.error(
+      "Missing SonarQube project key. Pass --project-key <key> or set TARGET_SONAR_PROJECT_KEY.",
+    );
+    return 1;
+  }
+
+  const client = new SonarClient({ token: config.sonarToken });
+  const scout = new SonarScout(client, { projectKey, branch: branchFlag });
+
+  console.log(
+    `ThirdShift Sonar Scan (project: ${projectKey}${branchFlag ? `, branch: ${branchFlag}` : ""})`,
+  );
+
+  try {
+    const [items, qualityGate] = await Promise.all([
+      scout.discover({
+        repoPath: config.targetRepoPath,
+        projectKey,
+        branch: branchFlag,
+      }),
+      client.getQualityGateStatus({
+        projectKey,
+        branch: branchFlag,
+      }),
+    ]);
+
+    console.log(`  Quality Gate: ${qualityGate.status}`);
+    const failingConditions = qualityGate.conditions.filter((cond) => cond.status !== "OK");
+    for (const cond of failingConditions) {
+      console.log(
+        `    - ${cond.metricKey}: ${cond.status} (actual=${cond.actualValue ?? "n/a"}, threshold=${cond.errorThreshold ?? "n/a"})`,
+      );
+    }
+
+    const summary = summarizeDiscoveredItems(items);
+    console.log(`  Open Issues:  ${items.length}`);
+    console.log(`  By Severity:  ${JSON.stringify(summary.bySeverity)}`);
+    console.log(`  By Type:      ${JSON.stringify(summary.byType)}`);
+
+    const topItems = items.slice(0, 10);
+    if (topItems.length > 0) {
+      console.log(`  Top Findings (showing ${topItems.length} of ${items.length}):`);
+      for (const item of topItems) {
+        const location = item.line !== undefined ? `${item.filePath ?? ""}:${item.line}` : (item.filePath ?? "");
+        console.log(`    [${item.severity.toUpperCase()}][${item.type}] ${location} — ${item.title}`);
+      }
+    }
+
+    if (shouldEnqueue) {
+      const queue = new WorkQueue(config.stateDir);
+      await queue.load();
+      const batch = await queue.enqueueMany(items);
+      console.log(
+        `  Queue Update: added=${batch.added.length}, deduplicated=${batch.skipped.length}, total=${queue.getStats().total}`,
+      );
+    } else {
+      console.log("  Queue Update: read-only mode (pass --enqueue to persist findings)");
+    }
+
+    return 0;
+  } catch (error: unknown) {
+    if (error instanceof SonarApiError) {
+      console.error(`SonarQube scan failed (${error.code}): ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
 async function main(argv: string[]): Promise<number> {
   if (argv.includes("--version") || argv.includes("-v")) {
     console.log(CLI_VERSION);
@@ -250,6 +379,9 @@ async function main(argv: string[]): Promise<number> {
   }
   if (command === "resume") {
     return runResumeCommand(argv);
+  }
+  if (command === "scan") {
+    return runScanCommand(argv);
   }
 
   console.error(`Unknown command: ${command}`);
