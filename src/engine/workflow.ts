@@ -46,6 +46,7 @@ export interface ShiftStepContext {
   workItem: WorkItem;
   ledger: IdempotencyLedger;
   attempt: number;
+  stepState: Record<string, unknown>;
 }
 
 export interface ShiftStepHooks {
@@ -72,6 +73,8 @@ export interface ShiftEngineOptions {
   hooks?: ShiftStepHooks;
   verifyMaxAttempts?: number;
   verifyRetryBackoffMs?: number;
+  manageLedgerInHooks?: boolean;
+  syncQueue?: boolean;
 }
 
 export interface ShiftItemResult {
@@ -84,11 +87,14 @@ export interface ShiftItemResult {
   checkpointPath: string;
   resumed: boolean;
   output: AgentWorkflowRunOutput["output"];
+  stepState: Record<string, unknown>;
+  error?: string;
 }
 
 interface CheckpointMetadata {
   idempotencyRunId: string;
   workItem: WorkItem;
+  stepState?: Record<string, unknown>;
 }
 
 const DEFAULT_VERIFY_MAX_ATTEMPTS = 3;
@@ -114,9 +120,11 @@ function buildShiftWorkflow(
   idempotencyRunId: string,
   workItem: WorkItem,
   ledger: IdempotencyLedger,
+  stepState: Record<string, unknown>,
   options: ShiftEngineOptions,
 ): OmegaWorkflow {
   const hooks = options.hooks ?? {};
+  const manageLedgerInHooks = options.manageLedgerInHooks ?? false;
   const verifyAttempts = { count: 0 };
 
   const makeContext = (attempt: number): ShiftStepContext => ({
@@ -125,6 +133,7 @@ function buildShiftWorkflow(
     workItem,
     ledger,
     attempt,
+    stepState,
   });
 
   const prepareTool = tool({
@@ -149,6 +158,10 @@ function buildShiftWorkflow(
     description: "Applies a ledger-guarded fix for the work item.",
     inputSchema: PERMISSIVE_INPUT_SCHEMA,
     execute: async () => {
+      if (manageLedgerInHooks && hooks.apply !== undefined) {
+        return hooks.apply(makeContext(1));
+      }
+
       const key = buildIdempotencyKey({
         runId: idempotencyRunId,
         workItemId: workItem.id,
@@ -203,6 +216,10 @@ function buildShiftWorkflow(
     description: "Publishes the verified branch and pull request behind the idempotency ledger.",
     inputSchema: PERMISSIVE_INPUT_SCHEMA,
     execute: async () => {
+      if (manageLedgerInHooks && hooks.publish !== undefined) {
+        return hooks.publish(makeContext(1));
+      }
+
       const key = buildIdempotencyKey({
         runId: idempotencyRunId,
         workItemId: workItem.id,
@@ -418,10 +435,23 @@ function extractCheckpointMetadata(
       "CORRUPT_STATE",
     );
   }
+  const restoredStepState =
+    typeof meta.stepState === "object" && meta.stepState !== null && !Array.isArray(meta.stepState)
+      ? structuredClone(meta.stepState)
+      : {};
   return {
     idempotencyRunId: meta.idempotencyRunId,
     workItem: meta.workItem,
+    stepState: restoredStepState,
   };
+}
+
+function extractFailureMessage(runOutput: AgentWorkflowRunOutput): string | undefined {
+  if (runOutput.status !== "failed") {
+    return undefined;
+  }
+  const failedStep = runOutput.steps.find((step) => step.status === "failed");
+  return failedStep?.error ?? runOutput.statusReason ?? "Workflow execution failed.";
 }
 
 export async function runShiftWorkflow(
@@ -431,18 +461,24 @@ export async function runShiftWorkflow(
   const saver = options.checkpointSaver ?? new CheckpointSaver(options.stateDir);
   const ledger = await ensureLedgerReady(options);
   const idempotencyRunId = input.runId ?? input.threadId;
+  const stepState: Record<string, unknown> = {};
   const checkpointMeta: CheckpointMetadata = {
     idempotencyRunId,
     workItem: input.workItem,
+    stepState,
   };
+  const shouldSyncQueue = options.syncQueue ?? true;
 
-  await syncQueueOnStart(options.workQueue, input.workItem);
+  if (shouldSyncQueue) {
+    await syncQueueOnStart(options.workQueue, input.workItem);
+  }
 
   const omegaWorkflow = buildShiftWorkflow(
     input.threadId,
     idempotencyRunId,
     input.workItem,
     ledger,
+    stepState,
     options,
   );
   const completedSteps: string[] = [];
@@ -468,7 +504,9 @@ export async function runShiftWorkflow(
   };
 
   const runOutput = await runner.run(omegaWorkflow.workflow, runInput);
-  await syncQueueOnFinish(options.workQueue, input.workItem.id, runOutput);
+  if (shouldSyncQueue) {
+    await syncQueueOnFinish(options.workQueue, input.workItem.id, runOutput);
+  }
   await recordRunStoreIfConfigured(
     options.runsDir,
     omegaWorkflow,
@@ -478,7 +516,8 @@ export async function runShiftWorkflow(
     input.workItem.id,
   );
 
-  return {
+  const error = extractFailureMessage(runOutput);
+  const result: ShiftItemResult = {
     threadId: input.threadId,
     runId: idempotencyRunId,
     workflowRunId: runOutput.id,
@@ -488,7 +527,12 @@ export async function runShiftWorkflow(
     checkpointPath: saver.getFilePath(input.threadId),
     resumed: false,
     output: runOutput.output,
+    stepState: structuredClone(stepState),
   };
+  if (error !== undefined) {
+    result.error = error;
+  }
+  return result;
 }
 
 export async function resumeShiftWorkflow(
@@ -505,12 +549,16 @@ export async function resumeShiftWorkflow(
   }
 
   const checkpointMeta = extractCheckpointMetadata(stored);
+  const stepState = checkpointMeta.stepState ?? {};
+  checkpointMeta.stepState = stepState;
+
   const ledger = await ensureLedgerReady(options);
   const omegaWorkflow = buildShiftWorkflow(
     stored.threadId,
     checkpointMeta.idempotencyRunId,
     checkpointMeta.workItem,
     ledger,
+    stepState,
     options,
   );
 
@@ -542,7 +590,10 @@ export async function resumeShiftWorkflow(
     runId: stored.runId,
   });
 
-  await syncQueueOnFinish(options.workQueue, checkpointMeta.workItem.id, runOutput);
+  const shouldSyncQueue = options.syncQueue ?? true;
+  if (shouldSyncQueue) {
+    await syncQueueOnFinish(options.workQueue, checkpointMeta.workItem.id, runOutput);
+  }
   await recordRunStoreIfConfigured(
     options.runsDir,
     omegaWorkflow,
@@ -552,7 +603,8 @@ export async function resumeShiftWorkflow(
     checkpointMeta.workItem.id,
   );
 
-  return {
+  const error = extractFailureMessage(runOutput);
+  const result: ShiftItemResult = {
     threadId: stored.threadId,
     runId: checkpointMeta.idempotencyRunId,
     workflowRunId: runOutput.id,
@@ -562,5 +614,10 @@ export async function resumeShiftWorkflow(
     checkpointPath: saver.getFilePath(stored.threadId),
     resumed: true,
     output: runOutput.output,
+    stepState: structuredClone(stepState),
   };
+  if (error !== undefined) {
+    result.error = error;
+  }
+  return result;
 }

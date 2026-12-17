@@ -143,6 +143,14 @@ describe("buildTirionArgs & parseTirionResult", () => {
     assert.equal(denied.ok, false);
     assert.equal(denied.status, WORKER_STATUSES.permission_denied);
 
+    const internalTimeout = parseTirionResult("", "Run timed out", 143);
+    assert.equal(internalTimeout.ok, false);
+    assert.equal(internalTimeout.status, WORKER_STATUSES.timed_out);
+
+    const sigintCancel = parseTirionResult("", "Interrupted", 130);
+    assert.equal(sigintCancel.ok, false);
+    assert.equal(sigintCancel.status, WORKER_STATUSES.cancelled);
+
     const crashed = parseTirionResult(
       "panic: unexpected EOF",
       "Authorization: Bearer squ_secret_token_1234567890 failed",

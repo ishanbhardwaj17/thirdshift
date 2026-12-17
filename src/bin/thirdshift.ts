@@ -2,9 +2,15 @@
 
 import { rm } from "node:fs/promises";
 import path from "node:path";
+import { GitHubPrAdapter } from "../adapters/github-pr.ts";
 import { SonarApiError, SonarClient } from "../adapters/sonar-client.ts";
 import { ConfigError, loadConfig, type ConfigOverrides } from "../config/load-config.ts";
-import { CheckpointError } from "../engine/checkpoint-saver.ts";
+import { CheckpointError, CheckpointSaver } from "../engine/checkpoint-saver.ts";
+import {
+  SHIFT_RUN_STATUSES,
+  runOneShiftItem,
+  type ShiftRunnerOptions,
+} from "../engine/shift-runner.ts";
 import { resumeShiftWorkflow, runShiftWorkflow } from "../engine/workflow.ts";
 import { SonarScout } from "../scouts/sonar-scout.ts";
 import { IdempotencyLedger } from "../state/ledger.ts";
@@ -32,17 +38,28 @@ Commands:
   dry-run           Run the stubbed crash-safe workflow end-to-end without API credentials
   resume <id>       Resume a saved workflow checkpoint by thread ID
   scan              Scan SonarQube Cloud for open issues and quality gate status (read-only by default)
+  status            Inspect queue stats, ledger stats, saved checkpoints, and in-progress items
+  run-one           Claim and execute one queued maintenance item end-to-end
 
 Options:
-  --dry-run            Allow missing API credentials during validation
-  --thread-id <id>     Thread ID for dry-run (default: demo-<timestamp>)
-  --project-key <key>  SonarQube project key for scan (defaults to TARGET_SONAR_PROJECT_KEY)
-  --branch <name>      Optional branch name for scan
-  --enqueue            Persist discovered scan issues into the local work queue
-  --state-dir <dir>    Override state directory path
-  --runs-dir <dir>     Override runs directory path
-  -v, --version        Print CLI version
-  -h, --help           Show this help message
+  --dry-run                 Allow missing API credentials during validation
+  --thread-id <id>          Thread ID for dry-run (default: demo-<timestamp>)
+  --repo <path>             Target repository path for run-one
+  --project-key <key>       SonarQube project key (defaults to TARGET_SONAR_PROJECT_KEY)
+  --base <branch>           Base branch override for run-one
+  --branch <name>           Optional branch name for scan
+  --enqueue                 Persist discovered scan issues into the local work queue
+  --worker-timeout-ms <ms>  Worker timeout in milliseconds for run-one
+  --effort <level>          Tirion reasoning effort override for run-one
+  --model <name>            Tirion base model override for run-one
+  --no-push                 Commit locally on the work branch without pushing or creating a PR
+  --no-pr                   Push branch without creating a pull request
+  --require-quality-gate    Fail verification if SonarQube Quality Gate status is ERROR
+  --resume <thread-id>      Resume an interrupted run-one checkpoint
+  --state-dir <dir>         Override state directory path
+  --runs-dir <dir>          Override runs directory path
+  -v, --version             Print CLI version
+  -h, --help                Show this help message
 `;
 
 function isNodeVersionSupported(versionString: string): boolean {
@@ -358,6 +375,182 @@ async function runScanCommand(argv: string[]): Promise<number> {
   }
 }
 
+async function runStatusCommand(argv: string[]): Promise<number> {
+  const stateDirFlag = getFlagValue(argv, "--state-dir");
+  const overrides: ConfigOverrides = { dryRun: true };
+  if (stateDirFlag !== undefined) {
+    overrides.stateDir = stateDirFlag;
+  }
+
+  let config;
+  try {
+    config = await loadConfig({ cliOverrides: overrides });
+  } catch (error: unknown) {
+    if (error instanceof ConfigError) {
+      console.error(`Configuration error (${error.field}): ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+
+  const queue = new WorkQueue(config.stateDir);
+  await queue.load();
+  const ledger = new IdempotencyLedger(config.stateDir);
+  await ledger.load();
+  const saver = new CheckpointSaver(config.stateDir);
+  const checkpoints = await saver.list();
+  const inProgress = queue.getInProgress();
+
+  console.log(`ThirdShift Status (stateDir: ${config.stateDir})`);
+  console.log(`  Queue:       ${JSON.stringify(queue.getStats())}`);
+  console.log(`  Ledger:      ${JSON.stringify(ledger.getStats())}`);
+  console.log(`  Checkpoints: ${checkpoints.length}`);
+  for (const cp of checkpoints) {
+    console.log(`    - ${cp.threadId} (runId=${cp.runId}, updatedAt=${cp.updatedAt})`);
+  }
+
+  if (inProgress.length > 0) {
+    console.log(`  In-Progress Items (${inProgress.length}):`);
+    for (const item of inProgress) {
+      console.log(`    - [${item.severity.toUpperCase()}] ${item.id}: ${item.title}`);
+    }
+  } else {
+    console.log("  In-Progress Items: 0");
+  }
+
+  return 0;
+}
+
+function parseOptionalPositiveIntFlag(argv: string[], flag: string): number | undefined {
+  const raw = getFlagValue(argv, flag);
+  if (raw === undefined) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    throw new ConfigError(`Invalid positive integer for ${flag}: "${raw}".`, flag);
+  }
+  return parsed;
+}
+
+async function runOneCommand(argv: string[]): Promise<number> {
+  const overrides: ConfigOverrides = { dryRun: true };
+  const repoFlag = getFlagValue(argv, "--repo");
+  const stateDirFlag = getFlagValue(argv, "--state-dir");
+  const runsDirFlag = getFlagValue(argv, "--runs-dir");
+  const projectKeyFlag = getFlagValue(argv, "--project-key");
+  const baseFlag = getFlagValue(argv, "--base");
+  const effortFlag = getFlagValue(argv, "--effort");
+  const modelFlag = getFlagValue(argv, "--model");
+  const resumeFlag = getFlagValue(argv, "--resume");
+  const noPush = argv.includes("--no-push");
+  const noPr = argv.includes("--no-pr");
+  const requireQualityGate = argv.includes("--require-quality-gate");
+
+  if (repoFlag !== undefined) {
+    overrides.targetRepoPath = repoFlag;
+  }
+  if (stateDirFlag !== undefined) {
+    overrides.stateDir = stateDirFlag;
+  }
+  if (runsDirFlag !== undefined) {
+    overrides.runsDir = runsDirFlag;
+  }
+
+  let config;
+  let workerTimeoutMs: number | undefined;
+  try {
+    config = await loadConfig({ cliOverrides: overrides });
+    workerTimeoutMs = parseOptionalPositiveIntFlag(argv, "--worker-timeout-ms");
+  } catch (error: unknown) {
+    if (error instanceof ConfigError) {
+      console.error(`Configuration error (${error.field}): ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+
+  if (!noPush && !noPr) {
+    const prAuth = await new GitHubPrAdapter({ repoPath: config.targetRepoPath }).checkAuth();
+    if (!prAuth.authenticated) {
+      console.error(`GitHub CLI is not authenticated: ${prAuth.message}`);
+      console.error("Run 'gh auth login' or pass --no-push / --no-pr.");
+      return 1;
+    }
+  }
+
+  const projectKey = (projectKeyFlag ?? config.targetSonarProjectKey).trim();
+  const sonarClient =
+    config.sonarToken !== null && projectKey.length > 0
+      ? new SonarClient({ token: config.sonarToken })
+      : undefined;
+
+  const runnerOptions: ShiftRunnerOptions = {
+    repoPath: config.targetRepoPath,
+    stateDir: config.stateDir,
+    runsDir: config.runsDir,
+    projectKey: projectKey.length > 0 ? projectKey : undefined,
+    baseBranch: baseFlag,
+    workerTimeoutMs: workerTimeoutMs ?? config.tirionTimeoutSeconds * 1000,
+    effort: effortFlag,
+    model: modelFlag,
+    noPush,
+    noPr,
+    requireQualityGate,
+    resumeThreadId: resumeFlag,
+    sonarClient,
+    onStepCompleted: (stepId) => {
+      console.log(`  [STEP] completed: ${stepId}`);
+    },
+  };
+
+  console.log(
+    `ThirdShift Run-One (repo: ${config.targetRepoPath}${noPush ? ", mode: local-only" : ""})`,
+  );
+
+  try {
+    const result = await runOneShiftItem(runnerOptions);
+    if (result.status === SHIFT_RUN_STATUSES.empty) {
+      console.log("  Queue is empty — no pending work items to process.");
+      return 0;
+    }
+
+    console.log(`  Status:       ${result.status}${result.skipReason ? ` (${result.skipReason})` : ""}`);
+    if (result.workItemId) console.log(`  Work Item:    ${result.workItemId}`);
+    if (result.threadId) console.log(`  Thread:       ${result.threadId}`);
+    if (result.branchName) console.log(`  Branch:       ${result.branchName}`);
+    if (result.commitSha) console.log(`  Commit:       ${result.commitSha}`);
+    if (result.prUrl) {
+      console.log(`  Draft PR:     ${result.prUrl}`);
+    } else if (noPush) {
+      console.log("  Publish:      local-only (--no-push enabled; push and PR skipped)");
+    } else if (noPr) {
+      console.log("  Publish:      branch pushed (--no-pr enabled; PR creation skipped)");
+    }
+    if (result.qualityGateStatus) {
+      console.log(`  Quality Gate: ${result.qualityGateStatus}`);
+    }
+    if (result.workerDurationMs !== undefined) {
+      const costText =
+        result.workerCostUsd !== undefined ? `, cost=$${result.workerCostUsd.toFixed(4)}` : "";
+      console.log(`  Worker:       ${result.workerDurationMs}ms${costText}`);
+    }
+    if (result.transcriptPath) console.log(`  Transcript:   ${result.transcriptPath}`);
+    if (result.runRecordPath) console.log(`  Run Record:   ${result.runRecordPath}`);
+    if (result.error) {
+      console.error(`  Error:        ${result.error}`);
+    }
+
+    return result.status === SHIFT_RUN_STATUSES.failed ? 1 : 0;
+  } catch (error: unknown) {
+    if (error instanceof CheckpointError) {
+      console.error(`Run-one resume failed (${error.code}): ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
 async function main(argv: string[]): Promise<number> {
   if (argv.includes("--version") || argv.includes("-v")) {
     console.log(CLI_VERSION);
@@ -382,6 +575,12 @@ async function main(argv: string[]): Promise<number> {
   }
   if (command === "scan") {
     return runScanCommand(argv);
+  }
+  if (command === "status") {
+    return runStatusCommand(argv);
+  }
+  if (command === "run-one") {
+    return runOneCommand(argv);
   }
 
   console.error(`Unknown command: ${command}`);
