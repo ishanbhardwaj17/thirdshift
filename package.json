@@ -1,0 +1,33 @@
+{
+  "name": "thirdshift",
+  "version": "0.1.0",
+  "description": "Autonomous overnight repository maintenance crew powered by Future AGI Omega and Sonar Tirion",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "thirdshift": "./dist/bin/thirdshift.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "dev": "node src/bin/thirdshift.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "1.5.0",
+    "@future-agi/omega-memory": "1.5.0",
+    "@future-agi/omega-sdk": "1.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}
