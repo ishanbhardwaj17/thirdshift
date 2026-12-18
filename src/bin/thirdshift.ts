@@ -5,7 +5,7 @@ import path from "node:path";
 import { GitHubPrAdapter } from "../adapters/github-pr.ts";
 import { SonarApiError, SonarClient } from "../adapters/sonar-client.ts";
 import { ConfigError, loadConfig, type ConfigOverrides } from "../config/load-config.ts";
-import { CheckpointError, CheckpointSaver } from "../engine/checkpoint-saver.ts";
+import { CheckpointError, CheckpointSaver, sanitizeThreadId } from "../engine/checkpoint-saver.ts";
 import { LockError } from "../engine/process-lock.ts";
 import {
   SHIFT_STOP_REASONS,
@@ -19,6 +19,13 @@ import {
   type ShiftRunnerOptions,
 } from "../engine/shift-runner.ts";
 import { resumeShiftWorkflow, runShiftWorkflow } from "../engine/workflow.ts";
+import {
+  listShiftSummaries,
+  loadShiftSummary,
+  renderMorningReportHtml,
+  renderMorningReportMarkdown,
+  writeMorningReport,
+} from "../reporting/morning-report.ts";
 import { SonarScout } from "../scouts/sonar-scout.ts";
 import { IdempotencyLedger } from "../state/ledger.ts";
 import {
@@ -48,6 +55,7 @@ Commands:
   status            Inspect queue stats, ledger stats, saved checkpoints, and in-progress items
   run-one           Claim and execute one queued maintenance item end-to-end
   shift             Run the autonomous multi-item overnight shift daemon with PID locking & budgets
+  report [<id>]     Generate a Morning Handover Report (HTML/Markdown) from a saved shift
 
 Options:
   --dry-run                         Allow missing API credentials during validation
@@ -68,6 +76,10 @@ Options:
   --model <name>                    Tirion base model override for run-one / shift
   --no-push                         Commit locally on the work branch without pushing or creating a PR
   --no-pr                           Push branch without creating a pull request
+  --no-report                       Skip automatic morning report generation after a shift
+  --latest                          Target the most recent shift when running report
+  --out-dir <dir>                   Output directory override for generated reports
+  --format <html|md|both>           Report format for thirdshift report (default: both)
   --require-quality-gate            Fail verification if SonarQube Quality Gate status is ERROR
   --resume <thread-id>              Resume an interrupted run-one checkpoint
   --state-dir <dir>                 Override state directory path
@@ -602,6 +614,7 @@ async function runShiftCommand(argv: string[]): Promise<number> {
   const scanBeforeShift = argv.includes("--scan");
   const noPush = argv.includes("--no-push");
   const noPr = argv.includes("--no-pr");
+  const noReport = argv.includes("--no-report");
   const requireQualityGate = argv.includes("--require-quality-gate");
 
   if (repoFlag !== undefined) {
@@ -698,6 +711,7 @@ async function runShiftCommand(argv: string[]): Promise<number> {
     maxCostUsd: maxCostUsd ?? config.maxRunUsd,
     maxConsecutiveFailures,
     scanBeforeShift,
+    autoReport: !noReport,
     noPush,
     noPr,
     requireQualityGate,
@@ -740,6 +754,15 @@ async function runShiftCommand(argv: string[]): Promise<number> {
     if (summary.summaryPath !== undefined) {
       console.log(`  Summary JSON:   ${summary.summaryPath}`);
     }
+    if (summary.eventLogPath !== undefined) {
+      console.log(`  Event Log:      ${summary.eventLogPath}`);
+    }
+    if (summary.reportHtmlPath !== undefined) {
+      console.log(`  Report (HTML):  ${summary.reportHtmlPath}`);
+    }
+    if (summary.reportMarkdownPath !== undefined) {
+      console.log(`  Report (MD):    ${summary.reportMarkdownPath}`);
+    }
 
     const fatalReasons = new Set<string>([
       SHIFT_STOP_REASONS.missing_repo,
@@ -757,6 +780,87 @@ async function runShiftCommand(argv: string[]): Promise<number> {
     process.off("SIGINT", handleShutdownSignal);
     process.off("SIGTERM", handleShutdownSignal);
   }
+}
+
+async function runReportCommand(argv: string[]): Promise<number> {
+  const runsDirFlag = getFlagValue(argv, "--runs-dir");
+  const outDirFlag = getFlagValue(argv, "--out-dir");
+  const formatFlag = (getFlagValue(argv, "--format") ?? "both").trim().toLowerCase();
+  const positionalArg = argv[1];
+  const targetShift =
+    positionalArg !== undefined && !positionalArg.startsWith("--") ? positionalArg : "latest";
+
+  if (formatFlag !== "html" && formatFlag !== "md" && formatFlag !== "both") {
+    console.error(`Invalid --format "${formatFlag}". Expected one of: html, md, both.`);
+    return 1;
+  }
+
+  const overrides: ConfigOverrides = { dryRun: true };
+  if (runsDirFlag !== undefined) {
+    overrides.runsDir = runsDirFlag;
+  }
+
+  let config;
+  try {
+    config = await loadConfig({ cliOverrides: overrides });
+  } catch (error: unknown) {
+    if (error instanceof ConfigError) {
+      console.error(`Configuration error (${error.field}): ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+
+  if (targetShift === "latest") {
+    const available = await listShiftSummaries(config.runsDir);
+    if (available.length === 0) {
+      console.error(
+        `No shift summaries found under "${path.join(config.runsDir, "shifts")}". Run 'thirdshift shift' first or specify --runs-dir.`,
+      );
+      return 1;
+    }
+  }
+
+  let loaded;
+  try {
+    loaded = await loadShiftSummary(config.runsDir, targetShift);
+  } catch (error: unknown) {
+    console.error(
+      `Unable to load shift summary: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return 1;
+  }
+
+  const resolvedOutDir = path.resolve(outDirFlag ?? path.join(config.runsDir, "reports"));
+  const safeId = sanitizeThreadId(loaded.summary.shiftId);
+
+  console.log(`ThirdShift Morning Report (shift: ${loaded.summary.shiftId})`);
+  if (formatFlag === "both") {
+    const paths = await writeMorningReport({
+      runsDir: config.runsDir,
+      summary: loaded.summary,
+      events: loaded.events,
+      outDir: resolvedOutDir,
+    });
+    console.log(`  Report (HTML): ${paths.htmlPath}`);
+    console.log(`  Report (MD):   ${paths.markdownPath}`);
+  } else if (formatFlag === "html") {
+    const htmlPath = path.join(resolvedOutDir, `${safeId}.html`);
+    await atomicWriteFile(
+      htmlPath,
+      renderMorningReportHtml({ summary: loaded.summary, events: loaded.events }),
+    );
+    console.log(`  Report (HTML): ${htmlPath}`);
+  } else {
+    const mdPath = path.join(resolvedOutDir, `${safeId}.md`);
+    await atomicWriteFile(
+      mdPath,
+      renderMorningReportMarkdown({ summary: loaded.summary, events: loaded.events }),
+    );
+    console.log(`  Report (MD):   ${mdPath}`);
+  }
+
+  return 0;
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -792,6 +896,9 @@ async function main(argv: string[]): Promise<number> {
   }
   if (command === "shift") {
     return runShiftCommand(argv);
+  }
+  if (command === "report") {
+    return runReportCommand(argv);
   }
 
   console.error(`Unknown command: ${command}`);

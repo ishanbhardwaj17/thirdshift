@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { buildBranchName } from "../src/adapters/git-adapter.ts";
 import { CheckpointSaver } from "../src/engine/checkpoint-saver.ts";
@@ -29,6 +30,9 @@ import {
 } from "../src/workers/agent-worker.ts";
 
 const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CLI_ENTRY = path.resolve(__dirname, "..", "src", "bin", "thirdshift.ts");
 
 async function gitRaw(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await execFileAsync("git", args, { cwd, windowsHide: true });
@@ -151,14 +155,40 @@ describe("ShiftDaemon (runShift)", () => {
     assert.equal(parent1, mainSha);
     assert.equal(parent2, mainSha);
 
-    // Verify summaryPath JSON persisted and lock released
+    // Verify summaryPath JSON, eventLogPath, reportHtmlPath, reportMarkdownPath, and CLI `report --latest`
     assert.ok(summary.summaryPath !== undefined);
+    assert.ok(summary.eventLogPath !== undefined);
+    assert.ok(summary.reportHtmlPath !== undefined);
+    assert.ok(summary.reportMarkdownPath !== undefined);
+
     const saved = JSON.parse(await readFile(summary.summaryPath, "utf8")) as {
       stopReason: string;
       succeeded: number;
     };
     assert.equal(saved.stopReason, SHIFT_STOP_REASONS.completed_queue);
     assert.equal(saved.succeeded, 2);
+
+    const eventLogRaw = await readFile(summary.eventLogPath, "utf8");
+    assert.match(eventLogRaw, /"shift\.started"/);
+    assert.match(eventLogRaw, /"item\.succeeded"/);
+    assert.match(eventLogRaw, /"shift\.finished"/);
+
+    const htmlReport = await readFile(summary.reportHtmlPath, "utf8");
+    assert.match(htmlReport, /shift-multi-1/);
+    assert.match(htmlReport, /completed_queue/);
+
+    const mdReport = await readFile(summary.reportMarkdownPath, "utf8");
+    assert.match(mdReport, /shift-multi-1/);
+
+    const customOutDir = path.join(fx.root, "custom-reports");
+    const { stdout: cliOut } = await execFileAsync(
+      process.execPath,
+      [CLI_ENTRY, "report", "--latest", "--runs-dir", fx.runsDir, "--out-dir", customOutDir],
+      { windowsHide: true },
+    );
+    assert.match(cliOut, /ThirdShift Morning Report \(shift: shift-multi-1\)/);
+    assert.match(cliOut, /Report \(HTML\):/);
+    assert.match(cliOut, /Report \(MD\):/);
 
     const lock = new ProcessLock(fx.stateDir);
     assert.equal(await lock.read(), null);

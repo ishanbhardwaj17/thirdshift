@@ -3,6 +3,11 @@ import path from "node:path";
 import { GIT_ERROR_CODES, GitAdapter } from "../adapters/git-adapter.ts";
 import type { GitHubPrAdapter } from "../adapters/github-pr.ts";
 import type { SonarClient } from "../adapters/sonar-client.ts";
+import {
+  SHIFT_EVENT_TYPES,
+  ShiftEventLog,
+} from "../reporting/event-log.ts";
+import { writeMorningReport } from "../reporting/morning-report.ts";
 import type { Scout } from "../scouts/scout.ts";
 import { IdempotencyLedger } from "../state/ledger.ts";
 import { WORK_ITEM_STATUSES } from "../state/work-item.ts";
@@ -61,6 +66,9 @@ export interface ShiftSummary {
   items: ShiftRunOneResult[];
   scanStats?: ShiftScanStats;
   summaryPath?: string;
+  eventLogPath?: string;
+  reportHtmlPath?: string;
+  reportMarkdownPath?: string;
 }
 
 export interface ShiftDaemonOptions {
@@ -75,6 +83,7 @@ export interface ShiftDaemonOptions {
   maxCostUsd?: number;
   maxConsecutiveFailures?: number;
   scanBeforeShift?: boolean;
+  autoReport?: boolean;
   noPush?: boolean;
   noPr?: boolean;
   requireQualityGate?: boolean;
@@ -97,6 +106,7 @@ export interface ShiftDaemonOptions {
   worker?: AgentWorker;
   sonarClient?: SonarClient;
   scout?: Scout;
+  eventLog?: ShiftEventLog;
   lockOptions?: ProcessLockOptions;
 }
 
@@ -268,6 +278,19 @@ export async function runShift(options: ShiftDaemonOptions): Promise<ShiftSummar
       const shiftId = options.shiftId ?? `shift-${startedMs}`;
       const startedAt = new Date(startedMs).toISOString();
       const summaryPath = path.join(runsDir, "shifts", `${sanitizeThreadId(shiftId)}.json`);
+      const eventLog =
+        options.eventLog ??
+        new ShiftEventLog({
+          runsDir,
+          shiftId,
+          clock: () => new Date(nowImpl()),
+        });
+
+      await eventLog.append({
+        type: SHIFT_EVENT_TYPES.shiftStarted,
+        message: `Shift started in ${mode} mode for ${repoPath}.`,
+        data: { mode, repoPath },
+      });
 
       let baseBranch = options.baseBranch?.trim() ?? "";
       let scanStats: ShiftScanStats | undefined;
@@ -282,12 +305,37 @@ export async function runShift(options: ShiftDaemonOptions): Promise<ShiftSummar
       let stopReason: ShiftStopReason = SHIFT_STOP_REASONS.completed_queue;
 
       const persistAndReturn = async (reason: ShiftStopReason): Promise<ShiftSummary> => {
+        if (reason !== SHIFT_STOP_REASONS.completed_queue) {
+          await eventLog.append({
+            type: SHIFT_EVENT_TYPES.shiftStopped,
+            message: `Shift stopped early: ${reason}.`,
+            data: { stopReason: reason },
+          });
+        }
+
         const endedMs = nowImpl();
+        const durationMs = Math.max(0, endedMs - startedMs);
+        await eventLog.append({
+          type: SHIFT_EVENT_TYPES.shiftFinished,
+          message: `Shift finished (${reason}): ${succeeded} succeeded, ${skipped} skipped, ${failed} failed.`,
+          data: {
+            stopReason: reason,
+            itemsAttempted: items.length,
+            succeeded,
+            skipped,
+            failed,
+            resumed,
+            totalCostUsd,
+            unknownCostItems,
+            durationMs,
+          },
+        });
+
         const summary: ShiftSummary = {
           shiftId,
           startedAt,
           endedAt: new Date(endedMs).toISOString(),
-          durationMs: Math.max(0, endedMs - startedMs),
+          durationMs,
           repoPath,
           baseBranch: baseBranch || "unknown",
           mode,
@@ -301,10 +349,23 @@ export async function runShift(options: ShiftDaemonOptions): Promise<ShiftSummar
           unknownCostItems,
           items,
           summaryPath,
+          eventLogPath: eventLog.filePath,
         };
         if (scanStats !== undefined) {
           summary.scanStats = scanStats;
         }
+
+        if (options.autoReport !== false) {
+          const events = await eventLog.readAll();
+          const reportPaths = await writeMorningReport({
+            runsDir,
+            summary,
+            events,
+          });
+          summary.reportHtmlPath = reportPaths.htmlPath;
+          summary.reportMarkdownPath = reportPaths.markdownPath;
+        }
+
         await atomicWriteJson(summaryPath, summary);
         return summary;
       };
@@ -349,6 +410,11 @@ export async function runShift(options: ShiftDaemonOptions): Promise<ShiftSummar
         logProgress(
           `Scan complete: discovered=${scanStats.discovered}, added=${scanStats.added}, deduplicated=${scanStats.deduplicated}`,
         );
+        await eventLog.append({
+          type: SHIFT_EVENT_TYPES.scanCompleted,
+          message: `Discovery scan (${options.scout.name}) found ${scanStats.discovered} issue(s); added ${scanStats.added}, deduplicated ${scanStats.deduplicated}.`,
+          data: { scout: options.scout.name, ...scanStats },
+        });
       }
 
       const pendingResumes = await findResumableThreads(workQueue, checkpointSaver);
@@ -435,6 +501,13 @@ export async function runShift(options: ShiftDaemonOptions): Promise<ShiftSummar
           items.push(result);
           if (result.resumed) {
             resumed += 1;
+            await eventLog.append({
+              type: SHIFT_EVENT_TYPES.itemResumed,
+              workItemId: result.workItemId,
+              threadId: result.threadId,
+              message: `Resumed interrupted work item ${result.workItemId ?? "unknown"}.`,
+              data: { branchName: result.branchName },
+            });
           }
 
           if (typeof result.workerCostUsd === "number" && Number.isFinite(result.workerCostUsd)) {
@@ -446,12 +519,41 @@ export async function runShift(options: ShiftDaemonOptions): Promise<ShiftSummar
           if (result.status === SHIFT_RUN_STATUSES.done) {
             succeeded += 1;
             consecutiveFailures = 0;
+            await eventLog.append({
+              type: SHIFT_EVENT_TYPES.itemSucceeded,
+              workItemId: result.workItemId,
+              threadId: result.threadId,
+              message: result.prUrl
+                ? `Completed work item and opened draft PR ${result.prUrl}.`
+                : `Completed work item on branch ${result.branchName ?? "unknown"}.`,
+              data: {
+                branchName: result.branchName,
+                commitSha: result.commitSha,
+                prUrl: result.prUrl,
+                qualityGateStatus: result.qualityGateStatus,
+                workerCostUsd: result.workerCostUsd,
+              },
+            });
           } else if (result.status === SHIFT_RUN_STATUSES.skipped) {
             skipped += 1;
             consecutiveFailures = 0;
+            await eventLog.append({
+              type: SHIFT_EVENT_TYPES.itemSkipped,
+              workItemId: result.workItemId,
+              threadId: result.threadId,
+              message: `Skipped work item (${result.skipReason ?? "unspecified"}).`,
+              data: { skipReason: result.skipReason, branchName: result.branchName },
+            });
           } else {
             failed += 1;
             consecutiveFailures += 1;
+            await eventLog.append({
+              type: SHIFT_EVENT_TYPES.itemFailed,
+              workItemId: result.workItemId,
+              threadId: result.threadId,
+              message: `Work item failed${result.errorCode ? ` (${result.errorCode})` : ""}: ${result.error ?? "unknown error"}`,
+              data: { errorCode: result.errorCode, branchName: result.branchName },
+            });
           }
 
           const immediateStop = mapImmediateStopCode(result, options.signal);
