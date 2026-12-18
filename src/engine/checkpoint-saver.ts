@@ -66,11 +66,16 @@ export function sanitizeThreadId(threadId: string): string {
   }
 
   const digest = createHash("sha256").update(trimmed, "utf8").digest("hex").slice(0, 16);
-  const replaced = trimmed
-    .replace(/[^A-Za-z0-9._-]/g, "_")
-    .replace(/^\.+/, "")
-    .replace(/\.+$/, "")
-    .slice(0, MAX_SAFE_PREFIX_LENGTH);
+  const sanitizedChars = trimmed.replace(/[^A-Za-z0-9._-]/g, "_");
+  let start = 0;
+  while (start < sanitizedChars.length && sanitizedChars[start] === ".") {
+    start += 1;
+  }
+  let end = sanitizedChars.length;
+  while (end > start && sanitizedChars[end - 1] === ".") {
+    end -= 1;
+  }
+  const replaced = sanitizedChars.slice(start, end).slice(0, MAX_SAFE_PREFIX_LENGTH);
 
   let prefix = replaced.length > 0 ? replaced : "thread";
   if (WINDOWS_RESERVED_NAME.test(prefix)) {

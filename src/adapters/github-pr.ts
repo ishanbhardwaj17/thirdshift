@@ -1,7 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import path from "node:path";
 import type { ReconcileResult } from "../state/ledger.ts";
 import type { WorkItem } from "../state/work-item.ts";
+import { terminateChildProcessTree } from "../utils/process-tree.ts";
 import { redactSensitiveText } from "../workers/tirion-worker.ts";
 
 export const GITHUB_PR_ERROR_CODES = {
@@ -116,28 +117,6 @@ function getErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
-function terminateChildTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.killed) {
-    return;
-  }
-  if (process.platform === "win32" && child.pid !== undefined) {
-    try {
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.on("error", () => {
-        child.kill();
-      });
-      return;
-    } catch {
-      child.kill();
-      return;
-    }
-  }
-  child.kill("SIGTERM");
-}
-
 function parsePullRequestObject(raw: unknown): PullRequestResult {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new GitHubPrError("Expected a JSON object for pull request.", GITHUB_PR_ERROR_CODES.INVALID_RESPONSE);
@@ -207,7 +186,7 @@ export class GitHubPrAdapter {
 
       const timer = setTimeout(() => {
         timedOut = true;
-        terminateChildTree(child);
+        terminateChildProcessTree(child);
       }, this.timeoutMs);
 
       child.stdout?.on("data", (chunk: Buffer) => {

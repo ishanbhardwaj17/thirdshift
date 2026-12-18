@@ -219,7 +219,11 @@ export class SonarClient {
     }
 
     const rawBaseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).trim();
-    this.baseUrl = rawBaseUrl.replace(/\/+$/, "");
+    let end = rawBaseUrl.length;
+    while (end > 0 && rawBaseUrl[end - 1] === "/") {
+      end -= 1;
+    }
+    this.baseUrl = rawBaseUrl.slice(0, end);
     this.token = options.token.trim();
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, stat } from "node:fs/promises";
 import path from "node:path";
@@ -11,6 +11,7 @@ import {
   type WorkItemSeverity,
   type WorkItemType,
 } from "../state/work-item.ts";
+import { terminateChildProcessTree } from "../utils/process-tree.ts";
 import { redactSensitiveText } from "../workers/tirion-worker.ts";
 import type { Scout, ScoutContext } from "./scout.ts";
 
@@ -53,12 +54,12 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_048_576;
 const DEFAULT_MAX_FINDINGS = 100;
 
-const TSC_DIAGNOSTIC_PATTERN = /^(.+?)\((\d+),(\d+)\):\s+(error|warning)\s+(TS\d+):\s+(.+)$/;
-const PYTEST_FAILED_SUMMARY_PATTERN = /^FAILED\s+([^\s:]+)(?:::([^\s]+))?(?:\s+-\s+(.+))?$/;
-const PYTEST_LOCATION_PATTERN = /^(.+?\.py):(\d+):\s+(.+)$/;
-const PYTEST_FILE_LINE_PATTERN = /^\s*File\s+"(.+?\.py)",\s+line\s+(\d+)/;
+const TSC_DIAGNOSTIC_PATTERN = /^([^(\r\n]+)\((\d+),(\d+)\): (error|warning) (TS\d+): ([^\r\n]+)$/;
+const PYTEST_FAILED_SUMMARY_PATTERN = /^FAILED ([^\s:]+)(?:::([^\s]+))?(?: - ([^\r\n]+))?$/;
+const PYTEST_LOCATION_PATTERN = /^([^:\r\n]+\.py):(\d+): ([^\r\n]+)$/;
+const PYTEST_FILE_LINE_PATTERN = /File "([^"\r\n]+\.py)", line (\d+)/;
 const GENERIC_DIAGNOSTIC_PATTERN =
-  /^((?:[A-Za-z]:[\\/])?[^:\r\n]+):(\d+)(?::(\d+))?:\s*(error|warning|fatal error)(?:\s+\[?([A-Za-z0-9_.:/-]+)\]?)?:\s*(.+)$/i;
+  /^((?:[A-Za-z]:[\\/])?[^:\r\n]+):(\d+)(?::(\d+))?:\s*(error|warning|fatal error)(?: \[?([A-Za-z0-9_.:/-]+)\]?)?:\s*([^\r\n]+)$/i;
 
 async function pathExists(targetPath: string): Promise<boolean> {
   try {
@@ -91,7 +92,10 @@ function normalizeRelativePath(rawFilePath: string, repoPath: string): string {
       normalized = rel;
     }
   } else {
-    const repoPosix = resolvedRepo.replace(/\\/g, "/").replace(/\/+$/, "");
+    let repoPosix = resolvedRepo.replace(/\\/g, "/");
+    while (repoPosix.endsWith("/")) {
+      repoPosix = repoPosix.slice(0, -1);
+    }
     const cleanPosix = cleaned.replace(/\\/g, "/");
     if (cleanPosix.toLowerCase().startsWith(`${repoPosix.toLowerCase()}/`)) {
       normalized = cleanPosix.slice(repoPosix.length + 1);
@@ -326,28 +330,6 @@ class BoundedOutput {
   }
 }
 
-function terminateChildTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.killed) {
-    return;
-  }
-  if (process.platform === "win32" && child.pid !== undefined) {
-    try {
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.on("error", () => {
-        child.kill();
-      });
-      return;
-    } catch {
-      child.kill();
-      return;
-    }
-  }
-  child.kill("SIGTERM");
-}
-
 function getErrorCode(error: unknown): string | undefined {
   if (typeof error === "object" && error !== null && "code" in error) {
     const code = (error as { code?: unknown }).code;
@@ -469,12 +451,12 @@ export class LocalCheckScout implements Scout {
 
       const timer = setTimeout(() => {
         timedOut = true;
-        terminateChildTree(child);
+        terminateChildProcessTree(child);
       }, timeoutMs);
 
       const onAbort = () => {
         aborted = true;
-        terminateChildTree(child);
+        terminateChildProcessTree(child);
       };
       ctx.signal?.addEventListener("abort", onAbort, { once: true });
 

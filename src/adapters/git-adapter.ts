@@ -1,7 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import type { WorkItem } from "../state/work-item.ts";
+import { terminateChildProcessTree } from "../utils/process-tree.ts";
 import { redactSensitiveText } from "../workers/tirion-worker.ts";
 
 export const GIT_ERROR_CODES = {
@@ -116,11 +117,18 @@ export function validateBranchName(branch: string): string {
 }
 
 export function buildBranchName(workItem: WorkItem): string {
-  const rawSlug = (workItem.ruleId ?? workItem.type)
+  const dashed = (workItem.ruleId ?? workItem.type)
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 24);
+    .replace(/[^a-z0-9]+/g, "-");
+  let start = 0;
+  while (start < dashed.length && dashed[start] === "-") {
+    start += 1;
+  }
+  let end = dashed.length;
+  while (end > start && dashed[end - 1] === "-") {
+    end -= 1;
+  }
+  const rawSlug = dashed.slice(start, end).slice(0, 24);
   const slug = rawSlug.length > 0 ? rawSlug : workItem.type;
 
   const cleanId = workItem.id
@@ -193,28 +201,6 @@ function parsePorcelainZ(raw: string): string[] {
   return Array.from(new Set(files));
 }
 
-function terminateChildTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.killed) {
-    return;
-  }
-  if (process.platform === "win32" && child.pid !== undefined) {
-    try {
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.on("error", () => {
-        child.kill();
-      });
-      return;
-    } catch {
-      child.kill();
-      return;
-    }
-  }
-  child.kill("SIGTERM");
-}
-
 interface ExecResult {
   exitCode: number | null;
   stdout: string;
@@ -259,7 +245,7 @@ export class GitAdapter {
 
       const timer = setTimeout(() => {
         timedOut = true;
-        terminateChildTree(child);
+        terminateChildProcessTree(child);
       }, this.timeoutMs);
 
       child.stdout?.on("data", (chunk: Buffer) => {

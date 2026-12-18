@@ -111,7 +111,6 @@ export interface ShiftDaemonOptions {
 }
 
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
-const DURATION_FULL_PATTERN = /^(?:\d+(?:\.\d+)?(?:ms|h|m|s))+$/i;
 const DURATION_TOKEN_PATTERN = /(\d+(?:\.\d+)?)(ms|h|m|s)/gi;
 
 const UNIT_MULTIPLIERS: Record<string, number> = {
@@ -123,14 +122,21 @@ const UNIT_MULTIPLIERS: Record<string, number> = {
 
 export function parseDurationMs(input: string): number {
   const trimmed = input.trim();
-  if (trimmed.length === 0 || !DURATION_FULL_PATTERN.test(trimmed)) {
+  if (trimmed.length === 0) {
     throw new Error(
       `Invalid duration "${input}". Expected positive tokens like "90s", "30m", "2h", or "1h30m".`,
     );
   }
 
   let totalMs = 0;
+  let consumed = 0;
   for (const match of trimmed.matchAll(DURATION_TOKEN_PATTERN)) {
+    if (match.index !== consumed) {
+      throw new Error(
+        `Invalid duration "${input}". Expected positive tokens like "90s", "30m", "2h", or "1h30m".`,
+      );
+    }
+    consumed += match[0].length;
     const amount = Number(match[1]);
     const unit = match[2].toLowerCase();
     const multiplier = UNIT_MULTIPLIERS[unit];
@@ -138,6 +144,12 @@ export function parseDurationMs(input: string): number {
       throw new Error(`Invalid duration token in "${input}".`);
     }
     totalMs += amount * multiplier;
+  }
+
+  if (consumed !== trimmed.length) {
+    throw new Error(
+      `Invalid duration "${input}". Expected positive tokens like "90s", "30m", "2h", or "1h30m".`,
+    );
   }
 
   const rounded = Math.round(totalMs);

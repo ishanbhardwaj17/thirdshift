@@ -1,6 +1,7 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import path from "node:path";
 import { atomicWriteFile } from "../utils/atomic-fs.ts";
+import { terminateChildProcessTree } from "../utils/process-tree.ts";
 import {
   WORKER_STATUSES,
   type AgentWorker,
@@ -370,30 +371,6 @@ class BoundedBuffer {
   }
 }
 
-function terminateProcessTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.killed) {
-    return;
-  }
-
-  if (process.platform === "win32" && child.pid !== undefined) {
-    try {
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.on("error", () => {
-        child.kill();
-      });
-      return;
-    } catch {
-      child.kill();
-      return;
-    }
-  }
-
-  child.kill("SIGTERM");
-}
-
 export class TirionWorker implements AgentWorker {
   readonly name = "tirion";
   private readonly options: TirionWorkerOptions;
@@ -439,12 +416,12 @@ export class TirionWorker implements AgentWorker {
 
       const timeoutHandle = setTimeout(() => {
         timedOut = true;
-        terminateProcessTree(child);
+        terminateChildProcessTree(child);
       }, task.timeoutMs);
 
       const onAbort = () => {
         cancelled = true;
-        terminateProcessTree(child);
+        terminateChildProcessTree(child);
       };
       task.signal?.addEventListener("abort", onAbort, { once: true });
 

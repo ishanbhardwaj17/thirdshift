@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import type { JsonObject } from "@future-agi/omega-core";
@@ -26,6 +26,7 @@ import {
 } from "../state/work-item.ts";
 import { WorkQueue } from "../state/work-queue.ts";
 import { atomicWriteJson } from "../utils/atomic-fs.ts";
+import { terminateChildProcessTree } from "../utils/process-tree.ts";
 import {
   WORKER_STATUSES,
   buildFixPrompt,
@@ -194,28 +195,6 @@ function getTypedErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
-function terminateVerifyTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.killed) {
-    return;
-  }
-  if (process.platform === "win32" && child.pid !== undefined) {
-    try {
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      killer.on("error", () => {
-        child.kill();
-      });
-      return;
-    } catch {
-      child.kill();
-      return;
-    }
-  }
-  child.kill("SIGTERM");
-}
-
 async function runVerifyCommand(spec: ShiftVerifyCommand, repoPath: string): Promise<string> {
   const timeoutMs = spec.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS;
   let timedOut = false;
@@ -233,7 +212,7 @@ async function runVerifyCommand(spec: ShiftVerifyCommand, repoPath: string): Pro
       const stderrChunks: Buffer[] = [];
       const timer = setTimeout(() => {
         timedOut = true;
-        terminateVerifyTree(child);
+        terminateChildProcessTree(child);
       }, timeoutMs);
 
       child.stdout?.on("data", (chunk: Buffer) => {
