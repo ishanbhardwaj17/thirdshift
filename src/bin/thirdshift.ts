@@ -4,6 +4,7 @@ import { rm } from "node:fs/promises";
 import path from "node:path";
 import { GitHubPrAdapter } from "../adapters/github-pr.ts";
 import { SonarApiError, SonarClient } from "../adapters/sonar-client.ts";
+import { runInitWizard } from "../cli/init-wizard.ts";
 import { ConfigError, loadConfig, type ConfigOverrides } from "../config/load-config.ts";
 import { CheckpointError, CheckpointSaver, sanitizeThreadId } from "../engine/checkpoint-saver.ts";
 import { LockError } from "../engine/process-lock.ts";
@@ -54,36 +55,41 @@ Usage:
   thirdshift <command> [options]
 
 Commands:
+  init              Initialize thirdshift.config.json and .env.example in a workspace
   doctor            Validate Node.js version, configuration, and writable state directory
   dry-run           Run the stubbed crash-safe workflow end-to-end without API credentials
   resume <id>       Resume a saved workflow checkpoint by thread ID
-  scan              Scan SonarQube Cloud for open issues and quality gate status (read-only by default)
+  scan              Scan SonarQube Cloud or local checks for open issues (read-only by default)
   status            Inspect queue stats, ledger stats, saved checkpoints, and in-progress items
   run-one           Claim and execute one queued maintenance item end-to-end
   shift             Run the autonomous multi-item overnight shift daemon with PID locking & budgets
   report [<id>]     Generate a Morning Handover Report (HTML/Markdown) from a saved shift
 
 Options:
-  --dry-run                         Allow missing API credentials during validation
+  --dir <path>                      Target directory for init (default: current working directory)
+  --yes                             Non-interactive mode for init (use flags + auto-detected defaults)
+  --force                           Overwrite existing config/.env.example files during init
+  --no-env-example                  Skip creating .env.example during init
+  --dry-run                         Allow missing API credentials during doctor validation
   --thread-id <id>                  Thread ID for dry-run (default: demo-<timestamp>)
   --repo <path>                     Target repository path for scan / run-one / shift
   --project-key <key>               SonarQube project key (defaults to TARGET_SONAR_PROJECT_KEY)
-  --base <branch>                   Base branch override for run-one / shift
+  --base <branch>                   Base branch override for init / run-one / shift
   --branch <name>                   Optional branch name for scan
-  --scout <sonar|local-check>       Discovery scout to use for scan / shift --scan (default: sonar)
+  --scout <sonar|local-check>       Discovery scout to use for init / scan / shift --scan (default: sonar)
   --check-preset <preset>           Local check preset: auto, tsc, pytest, custom (default: auto)
   --check-cmd <bin>                 Executable for local-check custom preset or override
   --check-arg <arg>                 Argument for local-check command (repeatable)
   --enqueue                         Persist discovered scan issues into the local work queue
-  --scan                            Run initial Sonar discovery scan before starting a shift
+  --scan                            Run initial discovery scan before starting a shift
   --duration <dur>                  Shift time budget (e.g., 90s, 30m, 2h, 1h30m, 8h)
   --max-items <n>                   Maximum work items to process during a shift
   --max-cost-usd <usd>              Maximum cumulative worker spend in USD during a shift
   --max-consecutive-failures <n>    Circuit breaker for consecutive item failures (default: 3)
   --worker-timeout-ms <ms>          Worker timeout in milliseconds for run-one / shift
   --provider-profile <profile>      Tirion Build provider profile override
-  --effort <level>                  Tirion reasoning effort override for run-one / shift
-  --model <name>                    Tirion base model override for run-one / shift
+  --effort <level>                  Tirion reasoning effort override for init / run-one / shift
+  --model <name>                    Tirion base model override for init / run-one / shift
   --no-push                         Commit locally on the work branch without pushing or creating a PR
   --no-pr                           Push branch without creating a pull request
   --no-report                       Skip automatic morning report generation after a shift
@@ -182,7 +188,10 @@ async function verifyWritableDirectory(dirPath: string): Promise<void> {
   await rm(probePath, { force: true });
 }
 
-async function runDoctor(dryRun: boolean): Promise<number> {
+async function runDoctor(argv: string[]): Promise<number> {
+  const dryRun = argv.includes("--dry-run");
+  const stateDirFlag = getFlagValue(argv, "--state-dir");
+  const runsDirFlag = getFlagValue(argv, "--runs-dir");
   const nodeVersion = process.versions.node;
   const nodeOk = isNodeVersionSupported(nodeVersion);
 
@@ -196,9 +205,20 @@ async function runDoctor(dryRun: boolean): Promise<number> {
     return 1;
   }
 
+  const overrides: ConfigOverrides = {};
+  if (dryRun) {
+    overrides.dryRun = true;
+  }
+  if (stateDirFlag !== undefined) {
+    overrides.stateDir = stateDirFlag;
+  }
+  if (runsDirFlag !== undefined) {
+    overrides.runsDir = runsDirFlag;
+  }
+
   let config;
   try {
-    config = await loadConfig({ cliOverrides: dryRun ? { dryRun: true } : {} });
+    config = await loadConfig({ cliOverrides: overrides });
   } catch (error: unknown) {
     if (error instanceof ConfigError) {
       console.error(`  [FAIL] Configuration (${error.field}): ${error.message}`);
@@ -974,6 +994,57 @@ async function runReportCommand(argv: string[]): Promise<number> {
   return 0;
 }
 
+async function runInitCommand(argv: string[]): Promise<number> {
+  const targetDir = getFlagValue(argv, "--dir") ?? process.cwd();
+  const projectKey = getFlagValue(argv, "--project-key");
+  const baseBranch = getFlagValue(argv, "--base");
+  const stateDir = getFlagValue(argv, "--state-dir");
+  const runsDir = getFlagValue(argv, "--runs-dir");
+  const providerProfile = getFlagValue(argv, "--provider-profile");
+  const model = getFlagValue(argv, "--model");
+  const effort = getFlagValue(argv, "--effort");
+  const nonInteractive = argv.includes("--yes");
+  const force = argv.includes("--force");
+  const createEnvExample = !argv.includes("--no-env-example");
+
+  const rawScout = getFlagValue(argv, "--scout")?.trim().toLowerCase();
+  if (rawScout !== undefined && rawScout !== "sonar" && rawScout !== "local-check") {
+    console.error(`Invalid --scout value "${rawScout}". Expected "sonar" or "local-check".`);
+    return 1;
+  }
+
+  const rawPreset = getFlagValue(argv, "--check-preset")?.trim().toLowerCase();
+  if (rawPreset !== undefined && !VALID_CHECK_PRESETS.has(rawPreset)) {
+    console.error(
+      `Invalid --check-preset value "${rawPreset}". Expected one of: auto, tsc, pytest, custom.`,
+    );
+    return 1;
+  }
+
+  const result = await runInitWizard({
+    targetDir,
+    projectKey,
+    scout: rawScout as "sonar" | "local-check" | undefined,
+    checkPreset: rawPreset as CheckPreset | undefined,
+    baseBranch,
+    stateDir,
+    runsDir,
+    providerProfile,
+    model,
+    effort,
+    nonInteractive,
+    force,
+    createEnvExample,
+  });
+
+  console.log(`ThirdShift Init (dir: ${path.resolve(targetDir)})`);
+  if (result.detectedPreset !== null) {
+    console.log(`  Detected local check preset: ${result.detectedPreset}`);
+  }
+  console.log(result.summary);
+  return 0;
+}
+
 async function main(argv: string[]): Promise<number> {
   if (argv.includes("--version") || argv.includes("-v")) {
     console.log(CLI_VERSION);
@@ -986,9 +1057,11 @@ async function main(argv: string[]): Promise<number> {
   }
 
   const command = argv[0];
+  if (command === "init") {
+    return runInitCommand(argv);
+  }
   if (command === "doctor") {
-    const dryRun = argv.includes("--dry-run");
-    return runDoctor(dryRun);
+    return runDoctor(argv);
   }
   if (command === "dry-run") {
     return runDryRunCommand(argv);
