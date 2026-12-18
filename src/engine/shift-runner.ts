@@ -21,6 +21,7 @@ import {
   buildIdempotencyKey,
 } from "../state/ledger.ts";
 import {
+  WORK_ITEM_SOURCES,
   WORK_ITEM_STATUSES,
   type WorkItem,
 } from "../state/work-item.ts";
@@ -62,6 +63,8 @@ const STRIPPED_WORKER_ENV_KEYS = new Set([
 const DEFAULT_WORKER_TIMEOUT_MS = 300_000;
 const DEFAULT_VERIFY_TIMEOUT_MS = 120_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+const DEFAULT_FLAKY_VERIFY_RUNS = 3;
+const MAX_VERIFY_OUTPUT_BYTES = 256 * 1024;
 
 export const SHIFT_RUN_STATUSES = {
   empty: "empty",
@@ -105,7 +108,9 @@ export interface ShiftRunnerOptions {
   signal?: AbortSignal;
   onHeartbeat?: (elapsedMs: number) => void;
   heartbeatIntervalMs?: number;
-  verifyCommand?: ShiftVerifyCommand;
+  verifyCommand?: ShiftVerifyCommand | string;
+  verifyArgs?: readonly string[];
+  verifyRuns?: number;
   verifyFn?: ShiftVerifyFn;
   onStepCompleted?: (stepId: string, output: unknown) => Promise<void> | void;
   workQueue?: WorkQueue;
@@ -195,14 +200,70 @@ function getTypedErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
-async function runVerifyCommand(spec: ShiftVerifyCommand, repoPath: string): Promise<string> {
+function resolveVerifyCommandSpec(
+  options: ShiftRunnerOptions,
+  workItem: WorkItem,
+): ShiftVerifyCommand | null {
+  if (typeof options.verifyCommand === "string") {
+    const cmd = options.verifyCommand.trim();
+    if (cmd.length === 0) {
+      return null;
+    }
+    return { command: cmd, args: options.verifyArgs };
+  }
+  if (options.verifyCommand !== undefined) {
+    return options.verifyCommand;
+  }
+  if (workItem.source === WORK_ITEM_SOURCES.flaky) {
+    const metaCmd = workItem.metadata?.verifyCommand;
+    if (typeof metaCmd === "string" && metaCmd.trim().length > 0) {
+      const metaArgsRaw = workItem.metadata?.verifyArgs;
+      const metaArgs = Array.isArray(metaArgsRaw)
+        ? metaArgsRaw.filter((entry): entry is string => typeof entry === "string")
+        : [];
+      return { command: metaCmd.trim(), args: metaArgs };
+    }
+  }
+  return null;
+}
+
+function resolveVerifyRunCount(
+  options: ShiftRunnerOptions,
+  workItem: WorkItem,
+  spec: ShiftVerifyCommand | null,
+): number {
+  if (spec === null) {
+    return 0;
+  }
+  if (options.verifyRuns !== undefined) {
+    return Math.max(0, options.verifyRuns);
+  }
+  if (workItem.source === WORK_ITEM_SOURCES.flaky) {
+    return DEFAULT_FLAKY_VERIFY_RUNS;
+  }
+  return 1;
+}
+
+async function executeVerifyOnce(
+  spec: ShiftVerifyCommand,
+  repoPath: string,
+  signal?: AbortSignal,
+): Promise<{ code: number | null; detail: string; timedOut: boolean; aborted: boolean }> {
   const timeoutMs = spec.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS;
   let timedOut = false;
+  let aborted = false;
+
+  if (signal?.aborted) {
+    return { code: null, detail: "Verification aborted before launch.", timedOut: false, aborted: true };
+  }
 
   const outcome = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
     (resolve, reject) => {
+      const verifyEnv = buildWorkerEnv(process.env);
+      delete verifyEnv.NODE_TEST_CONTEXT;
       const child = spawn(spec.command, spec.args ?? [], {
         cwd: repoPath,
+        env: verifyEnv,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
@@ -210,23 +271,45 @@ async function runVerifyCommand(spec: ShiftVerifyCommand, repoPath: string): Pro
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+
       const timer = setTimeout(() => {
         timedOut = true;
         terminateChildProcessTree(child);
       }, timeoutMs);
 
+      const onAbort = () => {
+        aborted = true;
+        terminateChildProcessTree(child);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+
       child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutChunks.push(chunk);
+        if (stdoutBytes < MAX_VERIFY_OUTPUT_BYTES) {
+          const take = chunk.subarray(0, MAX_VERIFY_OUTPUT_BYTES - stdoutBytes);
+          stdoutChunks.push(take);
+          stdoutBytes += take.byteLength;
+        }
       });
       child.stderr?.on("data", (chunk: Buffer) => {
-        stderrChunks.push(chunk);
+        if (stderrBytes < MAX_VERIFY_OUTPUT_BYTES) {
+          const take = chunk.subarray(0, MAX_VERIFY_OUTPUT_BYTES - stderrBytes);
+          stderrChunks.push(take);
+          stderrBytes += take.byteLength;
+        }
       });
       child.once("error", (err: Error) => {
-        clearTimeout(timer);
+        cleanup();
         reject(err);
       });
       child.once("close", (code: number | null) => {
-        clearTimeout(timer);
+        cleanup();
         resolve({
           code,
           stdout: Buffer.concat(stdoutChunks).toString("utf8"),
@@ -236,21 +319,48 @@ async function runVerifyCommand(spec: ShiftVerifyCommand, repoPath: string): Pro
     },
   );
 
-  if (timedOut) {
-    throw new Error(`Verification command timed out after ${timeoutMs}ms.`);
+  const detail = redactSensitiveText(
+    (outcome.stderr.trim() || outcome.stdout.trim() || `exit code ${String(outcome.code)}`).slice(
+      0,
+      400,
+    ),
+    [],
+    process.env,
+  );
+  return { code: outcome.code, detail, timedOut, aborted };
+}
+
+async function runVerifyCommand(
+  spec: ShiftVerifyCommand,
+  repoPath: string,
+  runs = 1,
+  signal?: AbortSignal,
+): Promise<string> {
+  const timeoutMs = spec.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS;
+  for (let runIndex = 1; runIndex <= runs; runIndex += 1) {
+    const attempt = await executeVerifyOnce(spec, repoPath, signal);
+    if (attempt.aborted) {
+      throw new Error(`Verification aborted on run ${runIndex}/${runs}.`);
+    }
+    if (attempt.timedOut) {
+      throw new Error(
+        runs > 1
+          ? `Stability check timed out on run ${runIndex}/${runs} after ${timeoutMs}ms.`
+          : `Verification command timed out after ${timeoutMs}ms.`,
+      );
+    }
+    if (attempt.code !== 0) {
+      throw new Error(
+        runs > 1
+          ? `Stability check failed on run ${runIndex}/${runs} (${spec.command}): ${attempt.detail}`
+          : `Verification command failed (${spec.command}): ${attempt.detail}`,
+      );
+    }
   }
-  if (outcome.code !== 0) {
-    const detail = redactSensitiveText(
-      (outcome.stderr.trim() || outcome.stdout.trim() || `exit code ${String(outcome.code)}`).slice(
-        0,
-        400,
-      ),
-      [],
-      process.env,
-    );
-    throw new Error(`Verification command failed (${spec.command}): ${detail}`);
-  }
-  return `Verification command passed: ${spec.command}`;
+
+  return runs > 1
+    ? `Stability verification passed (${runs}/${runs} consecutive runs): ${spec.command}`
+    : `Verification command passed: ${spec.command}`;
 }
 
 function createDefaultWorker(options: ShiftRunnerOptions): AgentWorker {
@@ -490,8 +600,10 @@ function createShiftHooks(params: {
         }
 
         const notes: string[] = [];
-        if (options.verifyCommand !== undefined) {
-          notes.push(await runVerifyCommand(options.verifyCommand, repoPath));
+        const verifySpec = resolveVerifyCommandSpec(options, ctx.workItem);
+        const verifyRuns = resolveVerifyRunCount(options, ctx.workItem, verifySpec);
+        if (verifySpec !== null && verifyRuns >= 1) {
+          notes.push(await runVerifyCommand(verifySpec, repoPath, verifyRuns, options.signal));
         }
         if (options.verifyFn !== undefined) {
           const customNote = await options.verifyFn({

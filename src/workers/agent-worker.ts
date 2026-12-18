@@ -1,4 +1,4 @@
-import type { WorkItem } from "../state/work-item.ts";
+import { WORK_ITEM_SOURCES, type WorkItem } from "../state/work-item.ts";
 
 export const WORKER_STATUSES = {
   succeeded: "succeeded",
@@ -69,6 +69,16 @@ export function buildFixPrompt(workItem: WorkItem, repoPath: string): string {
     "4. Do NOT run git commit, git push, create pull requests, or modify unrelated files.",
     "5. Do NOT read, print, or include secrets or `.env` values in code or output.",
   );
+
+  if (workItem.source === WORK_ITEM_SOURCES.flaky || workItem.source === WORK_ITEM_SOURCES.flake) {
+    lines.push(
+      "",
+      "Flaky Test Requirements:",
+      "- Diagnose and fix the underlying root cause (race conditions, timers, shared mutable state, nondeterministic ordering, or uncleaned temporary state).",
+      "- Do NOT hide the flake by adding test retries, marking the test as skipped/todo, adding arbitrary blind sleeps, or weakening assertions.",
+      "- Verify stability by running the affected test multiple consecutive times after your fix.",
+    );
+  }
 
   return lines.join("\n");
 }

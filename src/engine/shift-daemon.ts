@@ -21,6 +21,7 @@ import {
   runOneShiftItem,
   type ShiftRunOneResult,
   type ShiftRunnerOptions,
+  type ShiftVerifyCommand,
 } from "./shift-runner.ts";
 
 export const SHIFT_STOP_REASONS = {
@@ -88,6 +89,9 @@ export interface ShiftDaemonOptions {
   noPr?: boolean;
   requireQualityGate?: boolean;
   workerTimeoutMs?: number;
+  verifyRuns?: number;
+  verifyCommand?: ShiftVerifyCommand | string;
+  verifyArgs?: readonly string[];
   providerProfile?: string;
   inProcess?: boolean;
   model?: string;
@@ -526,6 +530,9 @@ export async function runShift(options: ShiftDaemonOptions): Promise<ShiftSummar
             projectKey: options.projectKey,
             baseBranch,
             workerTimeoutMs: options.workerTimeoutMs,
+            verifyRuns: options.verifyRuns,
+            verifyCommand: options.verifyCommand,
+            verifyArgs: options.verifyArgs,
             providerProfile: options.providerProfile,
             inProcess: options.inProcess,
             model: options.model,

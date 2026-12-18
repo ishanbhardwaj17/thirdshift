@@ -28,6 +28,11 @@ import {
   writeMorningReport,
 } from "../reporting/morning-report.ts";
 import {
+  FLAKY_PRESETS,
+  FlakyTestScout,
+  type FlakyPreset,
+} from "../scouts/flaky-test-scout.ts";
+import {
   CHECK_PRESETS,
   LocalCheckScout,
   type CheckPreset,
@@ -59,7 +64,7 @@ Commands:
   doctor            Validate Node.js version, configuration, and writable state directory
   dry-run           Run the stubbed crash-safe workflow end-to-end without API credentials
   resume <id>       Resume a saved workflow checkpoint by thread ID
-  scan              Scan SonarQube Cloud or local checks for open issues (read-only by default)
+  scan              Scan SonarQube Cloud, local checks, or flaky tests for issues (read-only by default)
   status            Inspect queue stats, ledger stats, saved checkpoints, and in-progress items
   run-one           Claim and execute one queued maintenance item end-to-end
   shift             Run the autonomous multi-item overnight shift daemon with PID locking & budgets
@@ -76,10 +81,15 @@ Options:
   --project-key <key>               SonarQube project key (defaults to TARGET_SONAR_PROJECT_KEY)
   --base <branch>                   Base branch override for init / run-one / shift
   --branch <name>                   Optional branch name for scan
-  --scout <sonar|local-check>       Discovery scout to use for init / scan / shift --scan (default: sonar)
+  --scout <sonar|local-check|flaky> Discovery scout for scan / shift --scan (default: sonar)
   --check-preset <preset>           Local check preset: auto, tsc, pytest, custom (default: auto)
   --check-cmd <bin>                 Executable for local-check custom preset or override
   --check-arg <arg>                 Argument for local-check command (repeatable)
+  --flaky-runs <n>                  Repeated test runs for flaky scout (2-50, default: 5)
+  --flaky-preset <preset>           Flaky scout preset: auto, node-test, pytest, custom (default: auto)
+  --flaky-cmd <bin>                 Executable for flaky scout custom preset or override
+  --flaky-arg <arg>                 Argument for flaky scout command (repeatable)
+  --verify-runs <n>                 Consecutive post-fix stability runs for run-one / shift (0-50)
   --enqueue                         Persist discovered scan issues into the local work queue
   --scan                            Run initial discovery scan before starting a shift
   --duration <dur>                  Shift time budget (e.g., 90s, 30m, 2h, 1h30m, 8h)
@@ -136,19 +146,42 @@ function getRepeatedFlagValues(argv: string[], flag: string): string[] {
 }
 
 interface ParsedScoutFlags {
-  scoutKind: "sonar" | "local-check";
+  scoutKind: "sonar" | "local-check" | "flaky";
   checkPreset: CheckPreset;
   checkCmd?: string;
   checkArgs?: string[];
+  flakyPreset: FlakyPreset;
+  flakyRuns: number;
+  flakyCmd?: string;
+  flakyArgs?: string[];
 }
 
 const VALID_CHECK_PRESETS = new Set<string>(Object.values(CHECK_PRESETS));
+const VALID_FLAKY_PRESETS = new Set<string>(Object.values(FLAKY_PRESETS));
+
+function parseOptionalBoundedIntFlag(
+  argv: string[],
+  flag: string,
+  min: number,
+  max: number,
+): number | undefined {
+  const raw = getFlagValue(argv, flag);
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  const parsed = Number(trimmed);
+  if (trimmed.length === 0 || !Number.isInteger(parsed) || parsed < min || parsed > max) {
+    throw new ConfigError(`Invalid integer for ${flag}: "${raw}". Expected ${min}-${max}.`, flag);
+  }
+  return parsed;
+}
 
 function parseScoutFlags(argv: string[]): ParsedScoutFlags {
   const rawScout = (getFlagValue(argv, "--scout") ?? "sonar").trim().toLowerCase();
-  if (rawScout !== "sonar" && rawScout !== "local-check") {
+  if (rawScout !== "sonar" && rawScout !== "local-check" && rawScout !== "flaky") {
     throw new ConfigError(
-      `Invalid --scout value "${rawScout}". Expected "sonar" or "local-check".`,
+      `Invalid --scout value "${rawScout}". Expected "sonar", "local-check", or "flaky".`,
       "--scout",
     );
   }
@@ -174,12 +207,47 @@ function parseScoutFlags(argv: string[]): ParsedScoutFlags {
     );
   }
 
+  const rawFlakyPreset = (getFlagValue(argv, "--flaky-preset") ?? FLAKY_PRESETS.auto)
+    .trim()
+    .toLowerCase();
+  if (!VALID_FLAKY_PRESETS.has(rawFlakyPreset)) {
+    throw new ConfigError(
+      `Invalid --flaky-preset value "${rawFlakyPreset}". Expected one of: auto, node-test, pytest, custom.`,
+      "--flaky-preset",
+    );
+  }
+
+  const flakyPreset = rawFlakyPreset as FlakyPreset;
+  const flakyRuns = parseOptionalBoundedIntFlag(argv, "--flaky-runs", 2, 50) ?? 5;
+  const flakyCmd = getFlagValue(argv, "--flaky-cmd");
+  const repeatedFlakyArgs = getRepeatedFlagValues(argv, "--flaky-arg");
+
+  if (flakyPreset === FLAKY_PRESETS.custom && (flakyCmd === undefined || flakyCmd.trim().length === 0)) {
+    throw new ConfigError(
+      'Option --flaky-preset custom requires --flaky-cmd <bin>.',
+      "--flaky-cmd",
+    );
+  }
+
   return {
     scoutKind: rawScout,
     checkPreset,
     checkCmd,
     checkArgs: repeatedArgs.length > 0 ? repeatedArgs : undefined,
+    flakyPreset,
+    flakyRuns,
+    flakyCmd,
+    flakyArgs: repeatedFlakyArgs.length > 0 ? repeatedFlakyArgs : undefined,
   };
+}
+
+function buildFlakyScout(scoutFlags: ParsedScoutFlags): FlakyTestScout {
+  return new FlakyTestScout({
+    preset: scoutFlags.flakyPreset,
+    command: scoutFlags.flakyCmd,
+    args: scoutFlags.flakyArgs,
+    runs: scoutFlags.flakyRuns,
+  });
 }
 
 async function verifyWritableDirectory(dirPath: string): Promise<void> {
@@ -472,6 +540,23 @@ async function runScanCommand(argv: string[]): Promise<number> {
     }
   }
 
+  if (scoutFlags.scoutKind === "flaky") {
+    const flakyScout = buildFlakyScout(scoutFlags);
+    console.log(
+      `ThirdShift Flaky Test Scan (repo: ${config.targetRepoPath}, preset: ${scoutFlags.flakyPreset}, runs: ${scoutFlags.flakyRuns})`,
+    );
+    try {
+      const items = await flakyScout.discover({ repoPath: config.targetRepoPath });
+      await printDiscoveredAndMaybeEnqueue(items, shouldEnqueue, config.stateDir);
+      return 0;
+    } catch (error: unknown) {
+      console.error(
+        `Flaky test scan failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 1;
+    }
+  }
+
   if (config.sonarToken === null) {
     console.error("Missing required SONAR_TOKEN. Set SONAR_TOKEN in your environment or .env file.");
     return 1;
@@ -626,9 +711,11 @@ async function runOneCommand(argv: string[]): Promise<number> {
 
   let config;
   let workerTimeoutMs: number | undefined;
+  let verifyRuns: number | undefined;
   try {
     config = await loadConfig({ cliOverrides: overrides });
     workerTimeoutMs = parseOptionalPositiveIntFlag(argv, "--worker-timeout-ms");
+    verifyRuns = parseOptionalBoundedIntFlag(argv, "--verify-runs", 0, 50);
   } catch (error: unknown) {
     if (error instanceof ConfigError) {
       console.error(`Configuration error (${error.field}): ${error.message}`);
@@ -666,6 +753,7 @@ async function runOneCommand(argv: string[]): Promise<number> {
     noPush,
     noPr,
     requireQualityGate,
+    verifyRuns,
     resumeThreadId: resumeFlag,
     sonarClient,
     onHeartbeat: (elapsedMs) => {
@@ -757,6 +845,7 @@ async function runShiftCommand(argv: string[]): Promise<number> {
   let maxCostUsd: number | undefined;
   let maxConsecutiveFailures: number | undefined;
   let workerTimeoutMs: number | undefined;
+  let verifyRuns: number | undefined;
 
   try {
     config = await loadConfig({ cliOverrides: overrides });
@@ -768,6 +857,7 @@ async function runShiftCommand(argv: string[]): Promise<number> {
     maxCostUsd = parseOptionalPositiveNumberFlag(argv, "--max-cost-usd");
     maxConsecutiveFailures = parseOptionalPositiveIntFlag(argv, "--max-consecutive-failures");
     workerTimeoutMs = parseOptionalPositiveIntFlag(argv, "--worker-timeout-ms");
+    verifyRuns = parseOptionalBoundedIntFlag(argv, "--verify-runs", 0, 50);
   } catch (error: unknown) {
     if (error instanceof ConfigError) {
       console.error(`Configuration error (${error.field}): ${error.message}`);
@@ -803,6 +893,8 @@ async function runShiftCommand(argv: string[]): Promise<number> {
         command: scoutFlags.checkCmd,
         args: scoutFlags.checkArgs,
       });
+    } else if (scoutFlags.scoutKind === "flaky") {
+      scout = buildFlakyScout(scoutFlags);
     } else if (sonarClient !== undefined) {
       scout = new SonarScout(sonarClient, { projectKey });
     } else {
@@ -846,6 +938,7 @@ async function runShiftCommand(argv: string[]): Promise<number> {
     noPush,
     noPr,
     requireQualityGate,
+    verifyRuns,
     workerTimeoutMs: workerTimeoutMs ?? config.tirionTimeoutSeconds * 1000,
     providerProfile: providerProfileFlag,
     inProcess: true,
