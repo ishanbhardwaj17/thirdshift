@@ -26,6 +26,12 @@ import {
   renderMorningReportMarkdown,
   writeMorningReport,
 } from "../reporting/morning-report.ts";
+import {
+  CHECK_PRESETS,
+  LocalCheckScout,
+  type CheckPreset,
+} from "../scouts/local-check-scout.ts";
+import type { Scout } from "../scouts/scout.ts";
 import { SonarScout } from "../scouts/sonar-scout.ts";
 import { IdempotencyLedger } from "../state/ledger.ts";
 import {
@@ -60,10 +66,14 @@ Commands:
 Options:
   --dry-run                         Allow missing API credentials during validation
   --thread-id <id>                  Thread ID for dry-run (default: demo-<timestamp>)
-  --repo <path>                     Target repository path for run-one / shift
+  --repo <path>                     Target repository path for scan / run-one / shift
   --project-key <key>               SonarQube project key (defaults to TARGET_SONAR_PROJECT_KEY)
   --base <branch>                   Base branch override for run-one / shift
   --branch <name>                   Optional branch name for scan
+  --scout <sonar|local-check>       Discovery scout to use for scan / shift --scan (default: sonar)
+  --check-preset <preset>           Local check preset: auto, tsc, pytest, custom (default: auto)
+  --check-cmd <bin>                 Executable for local-check custom preset or override
+  --check-arg <arg>                 Argument for local-check command (repeatable)
   --enqueue                         Persist discovered scan issues into the local work queue
   --scan                            Run initial Sonar discovery scan before starting a shift
   --duration <dur>                  Shift time budget (e.g., 90s, 30m, 2h, 1h30m, 8h)
@@ -106,6 +116,64 @@ function getFlagValue(argv: string[], flag: string): string | undefined {
   }
   const value = argv[index + 1];
   return value.startsWith("--") ? undefined : value;
+}
+
+function getRepeatedFlagValues(argv: string[], flag: string): string[] {
+  const values: string[] = [];
+  for (let i = 0; i < argv.length - 1; i += 1) {
+    if (argv[i] === flag) {
+      values.push(argv[i + 1]);
+      i += 1;
+    }
+  }
+  return values;
+}
+
+interface ParsedScoutFlags {
+  scoutKind: "sonar" | "local-check";
+  checkPreset: CheckPreset;
+  checkCmd?: string;
+  checkArgs?: string[];
+}
+
+const VALID_CHECK_PRESETS = new Set<string>(Object.values(CHECK_PRESETS));
+
+function parseScoutFlags(argv: string[]): ParsedScoutFlags {
+  const rawScout = (getFlagValue(argv, "--scout") ?? "sonar").trim().toLowerCase();
+  if (rawScout !== "sonar" && rawScout !== "local-check") {
+    throw new ConfigError(
+      `Invalid --scout value "${rawScout}". Expected "sonar" or "local-check".`,
+      "--scout",
+    );
+  }
+
+  const rawPreset = (getFlagValue(argv, "--check-preset") ?? CHECK_PRESETS.auto)
+    .trim()
+    .toLowerCase();
+  if (!VALID_CHECK_PRESETS.has(rawPreset)) {
+    throw new ConfigError(
+      `Invalid --check-preset value "${rawPreset}". Expected one of: auto, tsc, pytest, custom.`,
+      "--check-preset",
+    );
+  }
+
+  const checkPreset = rawPreset as CheckPreset;
+  const checkCmd = getFlagValue(argv, "--check-cmd");
+  const repeatedArgs = getRepeatedFlagValues(argv, "--check-arg");
+
+  if (checkPreset === CHECK_PRESETS.custom && (checkCmd === undefined || checkCmd.trim().length === 0)) {
+    throw new ConfigError(
+      'Option --check-preset custom requires --check-cmd <bin>.',
+      "--check-cmd",
+    );
+  }
+
+  return {
+    scoutKind: rawScout,
+    checkPreset,
+    checkCmd,
+    checkArgs: repeatedArgs.length > 0 ? repeatedArgs : undefined,
+  };
 }
 
 async function verifyWritableDirectory(dirPath: string): Promise<void> {
@@ -303,26 +371,85 @@ function summarizeDiscoveredItems(items: readonly NewWorkItemInput[]): {
   return { bySeverity, byType };
 }
 
+async function printDiscoveredAndMaybeEnqueue(
+  items: readonly NewWorkItemInput[],
+  shouldEnqueue: boolean,
+  stateDir: string,
+): Promise<void> {
+  const summary = summarizeDiscoveredItems(items);
+  console.log(`  Open Issues:  ${items.length}`);
+  console.log(`  By Severity:  ${JSON.stringify(summary.bySeverity)}`);
+  console.log(`  By Type:      ${JSON.stringify(summary.byType)}`);
+
+  const topItems = items.slice(0, 10);
+  if (topItems.length > 0) {
+    console.log(`  Top Findings (showing ${topItems.length} of ${items.length}):`);
+    for (const item of topItems) {
+      const location =
+        item.line !== undefined ? `${item.filePath ?? ""}:${item.line}` : (item.filePath ?? "");
+      console.log(`    [${item.severity.toUpperCase()}][${item.type}] ${location} — ${item.title}`);
+    }
+  }
+
+  if (shouldEnqueue) {
+    const queue = new WorkQueue(stateDir);
+    await queue.load();
+    const batch = await queue.enqueueMany([...items]);
+    console.log(
+      `  Queue Update: added=${batch.added.length}, deduplicated=${batch.skipped.length}, total=${queue.getStats().total}`,
+    );
+  } else {
+    console.log("  Queue Update: read-only mode (pass --enqueue to persist findings)");
+  }
+}
+
 async function runScanCommand(argv: string[]): Promise<number> {
+  const repoFlag = getFlagValue(argv, "--repo");
   const stateDirFlag = getFlagValue(argv, "--state-dir");
   const projectKeyFlag = getFlagValue(argv, "--project-key");
   const branchFlag = getFlagValue(argv, "--branch");
   const shouldEnqueue = argv.includes("--enqueue");
 
   const overrides: ConfigOverrides = { dryRun: true };
+  if (repoFlag !== undefined) {
+    overrides.targetRepoPath = repoFlag;
+  }
   if (stateDirFlag !== undefined) {
     overrides.stateDir = stateDirFlag;
   }
 
   let config;
+  let scoutFlags: ParsedScoutFlags;
   try {
     config = await loadConfig({ cliOverrides: overrides });
+    scoutFlags = parseScoutFlags(argv);
   } catch (error: unknown) {
     if (error instanceof ConfigError) {
       console.error(`Configuration error (${error.field}): ${error.message}`);
       return 1;
     }
     throw error;
+  }
+
+  if (scoutFlags.scoutKind === "local-check") {
+    const localScout = new LocalCheckScout({
+      preset: scoutFlags.checkPreset,
+      command: scoutFlags.checkCmd,
+      args: scoutFlags.checkArgs,
+    });
+    console.log(
+      `ThirdShift Local Check Scan (repo: ${config.targetRepoPath}, preset: ${scoutFlags.checkPreset})`,
+    );
+    try {
+      const items = await localScout.discover({ repoPath: config.targetRepoPath });
+      await printDiscoveredAndMaybeEnqueue(items, shouldEnqueue, config.stateDir);
+      return 0;
+    } catch (error: unknown) {
+      console.error(
+        `Local check scan failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 1;
+    }
   }
 
   if (config.sonarToken === null) {
@@ -366,31 +493,7 @@ async function runScanCommand(argv: string[]): Promise<number> {
       );
     }
 
-    const summary = summarizeDiscoveredItems(items);
-    console.log(`  Open Issues:  ${items.length}`);
-    console.log(`  By Severity:  ${JSON.stringify(summary.bySeverity)}`);
-    console.log(`  By Type:      ${JSON.stringify(summary.byType)}`);
-
-    const topItems = items.slice(0, 10);
-    if (topItems.length > 0) {
-      console.log(`  Top Findings (showing ${topItems.length} of ${items.length}):`);
-      for (const item of topItems) {
-        const location = item.line !== undefined ? `${item.filePath ?? ""}:${item.line}` : (item.filePath ?? "");
-        console.log(`    [${item.severity.toUpperCase()}][${item.type}] ${location} — ${item.title}`);
-      }
-    }
-
-    if (shouldEnqueue) {
-      const queue = new WorkQueue(config.stateDir);
-      await queue.load();
-      const batch = await queue.enqueueMany(items);
-      console.log(
-        `  Queue Update: added=${batch.added.length}, deduplicated=${batch.skipped.length}, total=${queue.getStats().total}`,
-      );
-    } else {
-      console.log("  Queue Update: read-only mode (pass --enqueue to persist findings)");
-    }
-
+    await printDiscoveredAndMaybeEnqueue(items, shouldEnqueue, config.stateDir);
     return 0;
   } catch (error: unknown) {
     if (error instanceof SonarApiError) {
@@ -628,6 +731,7 @@ async function runShiftCommand(argv: string[]): Promise<number> {
   }
 
   let config;
+  let scoutFlags: ParsedScoutFlags;
   let durationMs: number | undefined;
   let maxItems: number | undefined;
   let maxCostUsd: number | undefined;
@@ -636,6 +740,7 @@ async function runShiftCommand(argv: string[]): Promise<number> {
 
   try {
     config = await loadConfig({ cliOverrides: overrides });
+    scoutFlags = parseScoutFlags(argv);
     if (durationFlag !== undefined) {
       durationMs = parseDurationMs(durationFlag);
     }
@@ -670,17 +775,23 @@ async function runShiftCommand(argv: string[]): Promise<number> {
       ? new SonarClient({ token: config.sonarToken })
       : undefined;
 
-  if (scanBeforeShift && sonarClient === undefined) {
-    console.error(
-      "Cannot run --scan without SONAR_TOKEN and a project key (--project-key or TARGET_SONAR_PROJECT_KEY).",
-    );
-    return 1;
+  let scout: Scout | undefined;
+  if (scanBeforeShift) {
+    if (scoutFlags.scoutKind === "local-check") {
+      scout = new LocalCheckScout({
+        preset: scoutFlags.checkPreset,
+        command: scoutFlags.checkCmd,
+        args: scoutFlags.checkArgs,
+      });
+    } else if (sonarClient !== undefined) {
+      scout = new SonarScout(sonarClient, { projectKey });
+    } else {
+      console.error(
+        "Cannot run --scan with --scout sonar without SONAR_TOKEN and a project key (--project-key or TARGET_SONAR_PROJECT_KEY).",
+      );
+      return 1;
+    }
   }
-
-  const scout =
-    scanBeforeShift && sonarClient !== undefined
-      ? new SonarScout(sonarClient, { projectKey })
-      : undefined;
 
   const controller = new AbortController();
   let signalCount = 0;
