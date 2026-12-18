@@ -155,6 +155,34 @@ describe("LocalCheckScout parsers & helpers", () => {
     assert.equal(findings[1].line, 25);
     assert.equal(findings[1].ruleId, "W0611");
     assert.equal(findings[1].severity, WORK_ITEM_SEVERITIES.medium);
+
+    // Bracketed and unbracketed rule IDs (including colons inside rule IDs)
+    const ruleVariants = parseGenericDiagnostics(
+      [
+        "src/a.ts:10:2: error TS2345: Type mismatch",
+        "src/a.ts:10:2: error typescript:S8786: Bad regex",
+        "src/a.ts:10:2: error [typescript:S8786]: Bad regex",
+      ].join("\n"),
+      repoPath,
+    );
+    assert.equal(ruleVariants.length, 3);
+    assert.equal(ruleVariants[0].ruleId, "TS2345");
+    assert.equal(ruleVariants[0].message, "Type mismatch");
+    assert.equal(ruleVariants[1].ruleId, "typescript:S8786");
+    assert.equal(ruleVariants[1].message, "Bad regex");
+    assert.equal(ruleVariants[2].ruleId, "typescript:S8786");
+    assert.equal(ruleVariants[2].message, "Bad regex");
+
+    // Malformed mismatched brackets are rejected cleanly
+    assert.deepEqual(parseGenericDiagnostics("src/a.ts:10:2: error [TS2345: Missing bracket", repoPath), []);
+    assert.deepEqual(
+      parseGenericDiagnostics("src/a.ts:10:2: error TS2345]: Missing open bracket", repoPath),
+      [],
+    );
+
+    // Long malformed colon-heavy input completes cleanly in linear time without backtracking
+    const longMalformed = `${"a:1:2:".repeat(10_000)} error ${"x".repeat(10_000)}`;
+    assert.deepEqual(parseGenericDiagnostics(longMalformed, repoPath), []);
   });
 
   it("detectCheckPreset detects tsconfig.json (tsc), pyproject.toml (pytest), and returns null on empty dir", async (t) => {

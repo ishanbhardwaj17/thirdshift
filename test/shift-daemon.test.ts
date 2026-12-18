@@ -90,7 +90,7 @@ describe("parseDurationMs", () => {
     assert.equal(parseDurationMs("1h30m"), 5_400_000);
     assert.equal(parseDurationMs("8h"), 28_800_000);
 
-    for (const bad of ["", "0s", "-5m", "10d", "abc", "1h-20m", "   "]) {
+    for (const bad of ["", "0s", "-5m", "10d", "abc", "1h-20m", "   ", "1.s", `${"9".repeat(50_000)}x`]) {
       assert.throws(() => parseDurationMs(bad), /Invalid duration|greater than zero/);
     }
   });

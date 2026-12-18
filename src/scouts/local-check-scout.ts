@@ -58,8 +58,6 @@ const TSC_DIAGNOSTIC_PATTERN = /^([^(\r\n]+)\((\d+),(\d+)\): (error|warning) (TS
 const PYTEST_FAILED_SUMMARY_PATTERN = /^FAILED ([^\s:]+)(?:::([^\s]+))?(?: - ([^\r\n]+))?$/;
 const PYTEST_LOCATION_PATTERN = /^([^:\r\n]+\.py):(\d+): ([^\r\n]+)$/;
 const PYTEST_FILE_LINE_PATTERN = /File "([^"\r\n]+\.py)", line (\d+)/;
-const GENERIC_DIAGNOSTIC_PATTERN =
-  /^((?:[A-Za-z]:[\\/])?[^:\r\n]+):(\d+)(?::(\d+))?:\s*(error|warning|fatal error)(?: \[?([A-Za-z0-9_.:/-]+)\]?)?:\s*([^\r\n]+)$/i;
 
 async function pathExists(targetPath: string): Promise<boolean> {
   try {
@@ -207,30 +205,174 @@ export function parsePytestOutput(output: string, repoPath: string): ParsedCheck
   return findings;
 }
 
+function isAsciiLetter(charCode: number): boolean {
+  return (charCode >= 65 && charCode <= 90) || (charCode >= 97 && charCode <= 122);
+}
+
+function isAsciiDigit(charCode: number): boolean {
+  return charCode >= 48 && charCode <= 57;
+}
+
+function isRuleChar(charCode: number): boolean {
+  return (
+    isAsciiLetter(charCode) ||
+    isAsciiDigit(charCode) ||
+    charCode === 95 || // _
+    charCode === 46 || // .
+    charCode === 58 || // :
+    charCode === 47 || // /
+    charCode === 45 // -
+  );
+}
+
+function skipHorizontalSpace(text: string, start: number): number {
+  let cursor = start;
+  while (cursor < text.length && (text[cursor] === " " || text[cursor] === "\t")) {
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function readDigits(text: string, start: number): { digits: string; nextIndex: number } | null {
+  let cursor = start;
+  while (cursor < text.length && isAsciiDigit(text.charCodeAt(cursor))) {
+    cursor += 1;
+  }
+  if (cursor === start) {
+    return null;
+  }
+  return { digits: text.slice(start, cursor), nextIndex: cursor };
+}
+
+function matchDiagnosticLevel(
+  text: string,
+  start: number,
+): { level: string; nextIndex: number } | null {
+  const lowered = text.slice(start, start + 11).toLowerCase();
+  for (const label of ["fatal error", "warning", "error"]) {
+    if (lowered.startsWith(label)) {
+      const nextIndex = start + label.length;
+      const boundary = text[nextIndex];
+      if (boundary === ":" || boundary === " ") {
+        return { level: label, nextIndex };
+      }
+    }
+  }
+  return null;
+}
+
+function parseOptionalRule(
+  text: string,
+  start: number,
+): { ruleId?: string; nextIndex: number } | null {
+  if (text[start] === ":") {
+    return { nextIndex: start + 1 };
+  }
+  if (text[start] !== " ") {
+    return null;
+  }
+
+  let cursor = start + 1;
+  if (text[cursor] === "[") {
+    cursor += 1;
+    const ruleStart = cursor;
+    while (cursor < text.length && isRuleChar(text.charCodeAt(cursor))) {
+      cursor += 1;
+    }
+    if (cursor === ruleStart || text[cursor] !== "]" || text[cursor + 1] !== ":") {
+      return null;
+    }
+    return {
+      ruleId: text.slice(ruleStart, cursor),
+      nextIndex: cursor + 2,
+    };
+  }
+
+  const ruleStart = cursor;
+  while (cursor < text.length && isRuleChar(text.charCodeAt(cursor))) {
+    cursor += 1;
+  }
+  if (cursor === ruleStart || text[cursor] === "]") {
+    return null;
+  }
+
+  const delimiterIndex = text.lastIndexOf(":", cursor - 1);
+  if (delimiterIndex <= ruleStart) {
+    return null;
+  }
+
+  return {
+    ruleId: text.slice(ruleStart, delimiterIndex),
+    nextIndex: delimiterIndex + 1,
+  };
+}
+
+function parseGenericDiagnosticLine(rawLine: string, repoPath: string): ParsedCheckFinding | null {
+  const line = rawLine.trim();
+  if (line.length === 0) {
+    return null;
+  }
+
+  const hasWindowsDrive =
+    line.length >= 3 &&
+    isAsciiLetter(line.charCodeAt(0)) &&
+    line[1] === ":" &&
+    (line[2] === "\\" || line[2] === "/");
+
+  const pathColonIndex = line.indexOf(":", hasWindowsDrive ? 3 : 0);
+  if (pathColonIndex <= 0) {
+    return null;
+  }
+
+  const lineToken = readDigits(line, pathColonIndex + 1);
+  if (lineToken === null || line[lineToken.nextIndex] !== ":") {
+    return null;
+  }
+
+  let cursor = lineToken.nextIndex + 1;
+  const colToken = readDigits(line, cursor);
+  if (colToken !== null && line[colToken.nextIndex] === ":") {
+    cursor = colToken.nextIndex + 1;
+  }
+
+  cursor = skipHorizontalSpace(line, cursor);
+  const levelMatch = matchDiagnosticLevel(line, cursor);
+  if (levelMatch === null) {
+    return null;
+  }
+
+  const ruleMatch = parseOptionalRule(line, levelMatch.nextIndex);
+  if (ruleMatch === null) {
+    return null;
+  }
+
+  const message = line.slice(ruleMatch.nextIndex).trim();
+  if (message.length === 0) {
+    return null;
+  }
+
+  const lineNum = Number.parseInt(lineToken.digits, 10);
+  return {
+    filePath: normalizeRelativePath(line.slice(0, pathColonIndex), repoPath),
+    line: Number.isInteger(lineNum) && lineNum >= 1 ? lineNum : undefined,
+    ruleId: ruleMatch.ruleId,
+    message,
+    severity: levelMatch.level.includes("error")
+      ? WORK_ITEM_SEVERITIES.high
+      : WORK_ITEM_SEVERITIES.medium,
+    type: WORK_ITEM_TYPES.reliability,
+  };
+}
+
 export function parseGenericDiagnostics(output: string, repoPath: string): ParsedCheckFinding[] {
   const findings: ParsedCheckFinding[] = [];
   const lines = output.split(/\r?\n/);
 
   for (const rawLine of lines) {
-    const match = rawLine.trim().match(GENERIC_DIAGNOSTIC_PATTERN);
-    if (match === null) {
-      continue;
+    const parsed = parseGenericDiagnosticLine(rawLine, repoPath);
+    if (parsed !== null) {
+      findings.push(parsed);
     }
-
-    const filePath = normalizeRelativePath(match[1], repoPath);
-    const lineNum = Number.parseInt(match[2], 10);
-    const level = match[4].toLowerCase();
-    const ruleId = match[5]?.trim();
-    const message = match[6].trim();
-
-    findings.push({
-      filePath,
-      line: Number.isInteger(lineNum) && lineNum >= 1 ? lineNum : undefined,
-      ruleId: ruleId && ruleId.length > 0 ? ruleId : undefined,
-      message,
-      severity: level.includes("error") ? WORK_ITEM_SEVERITIES.high : WORK_ITEM_SEVERITIES.medium,
-      type: WORK_ITEM_TYPES.reliability,
-    });
   }
 
   return findings;

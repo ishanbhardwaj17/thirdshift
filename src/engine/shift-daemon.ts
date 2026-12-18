@@ -111,7 +111,6 @@ export interface ShiftDaemonOptions {
 }
 
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
-const DURATION_TOKEN_PATTERN = /(\d+(?:\.\d+)?)(ms|h|m|s)/gi;
 
 const UNIT_MULTIPLIERS: Record<string, number> = {
   ms: 1,
@@ -119,6 +118,51 @@ const UNIT_MULTIPLIERS: Record<string, number> = {
   m: 60_000,
   h: 3_600_000,
 };
+
+function isAsciiDigit(charCode: number): boolean {
+  return charCode >= 48 && charCode <= 57;
+}
+
+function readDurationNumber(text: string, start: number): { value: number; nextIndex: number } | null {
+  let cursor = start;
+  while (cursor < text.length && isAsciiDigit(text.charCodeAt(cursor))) {
+    cursor += 1;
+  }
+  if (cursor === start) {
+    return null;
+  }
+
+  if (cursor < text.length && text[cursor] === ".") {
+    const fracStart = cursor + 1;
+    let fracEnd = fracStart;
+    while (fracEnd < text.length && isAsciiDigit(text.charCodeAt(fracEnd))) {
+      fracEnd += 1;
+    }
+    if (fracEnd === fracStart) {
+      return null;
+    }
+    cursor = fracEnd;
+  }
+
+  const value = Number(text.slice(start, cursor));
+  if (!Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  return { value, nextIndex: cursor };
+}
+
+function readDurationUnit(text: string, start: number): { multiplier: number; nextIndex: number } | null {
+  const twoChars = text.slice(start, start + 2).toLowerCase();
+  if (twoChars === "ms") {
+    return { multiplier: UNIT_MULTIPLIERS.ms, nextIndex: start + 2 };
+  }
+  const oneChar = text.slice(start, start + 1).toLowerCase();
+  const multiplier = UNIT_MULTIPLIERS[oneChar];
+  if (multiplier !== undefined) {
+    return { multiplier, nextIndex: start + 1 };
+  }
+  return null;
+}
 
 export function parseDurationMs(input: string): number {
   const trimmed = input.trim();
@@ -129,27 +173,24 @@ export function parseDurationMs(input: string): number {
   }
 
   let totalMs = 0;
-  let consumed = 0;
-  for (const match of trimmed.matchAll(DURATION_TOKEN_PATTERN)) {
-    if (match.index !== consumed) {
+  let cursor = 0;
+  while (cursor < trimmed.length) {
+    const parsedNum = readDurationNumber(trimmed, cursor);
+    if (parsedNum === null) {
       throw new Error(
         `Invalid duration "${input}". Expected positive tokens like "90s", "30m", "2h", or "1h30m".`,
       );
     }
-    consumed += match[0].length;
-    const amount = Number(match[1]);
-    const unit = match[2].toLowerCase();
-    const multiplier = UNIT_MULTIPLIERS[unit];
-    if (!Number.isFinite(amount) || amount < 0 || multiplier === undefined) {
-      throw new Error(`Invalid duration token in "${input}".`);
-    }
-    totalMs += amount * multiplier;
-  }
 
-  if (consumed !== trimmed.length) {
-    throw new Error(
-      `Invalid duration "${input}". Expected positive tokens like "90s", "30m", "2h", or "1h30m".`,
-    );
+    const parsedUnit = readDurationUnit(trimmed, parsedNum.nextIndex);
+    if (parsedUnit === null) {
+      throw new Error(
+        `Invalid duration "${input}". Expected positive tokens like "90s", "30m", "2h", or "1h30m".`,
+      );
+    }
+
+    totalMs += parsedNum.value * parsedUnit.multiplier;
+    cursor = parsedUnit.nextIndex;
   }
 
   const rounded = Math.round(totalMs);
