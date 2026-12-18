@@ -16,6 +16,7 @@ import {
   type PullRequestResult,
 } from "../adapters/github-pr.ts";
 import type { SonarClient, SonarQualityGateStatusValue } from "../adapters/sonar-client.ts";
+import { DocsDriftScout, type DocsDriftScoutOptions } from "../scouts/docs-drift-scout.ts";
 import {
   IdempotencyLedger,
   buildIdempotencyKey,
@@ -330,6 +331,63 @@ async function executeVerifyOnce(
   return { code: outcome.code, detail, timedOut, aborted };
 }
 
+async function verifyDocsDriftResolved(
+  repoPath: string,
+  workItem: WorkItem,
+  signal?: AbortSignal,
+): Promise<string> {
+  const scoutOptions: DocsDriftScoutOptions = {};
+  if (workItem.filePath !== undefined && workItem.filePath.trim().length > 0) {
+    scoutOptions.paths = [workItem.filePath];
+  }
+  const metaHelpCmd = workItem.metadata?.helpCommand;
+  if (typeof metaHelpCmd === "string" && metaHelpCmd.trim().length > 0) {
+    scoutOptions.helpCommand = metaHelpCmd.trim();
+  }
+  const metaHelpArgs = workItem.metadata?.helpArgs;
+  if (Array.isArray(metaHelpArgs)) {
+    scoutOptions.helpArgs = metaHelpArgs.filter((entry): entry is string => typeof entry === "string");
+  }
+  const metaCliName = workItem.metadata?.cliName;
+  if (typeof metaCliName === "string" && metaCliName.trim().length > 0) {
+    scoutOptions.cliName = metaCliName.trim();
+  }
+
+  const scout = new DocsDriftScout(scoutOptions);
+  const remaining = await scout.discover({ repoPath, signal });
+
+  const normalizedFile = workItem.filePath?.replace(/\\/g, "/");
+  const targetMeta =
+    typeof workItem.metadata?.target === "string" ? workItem.metadata.target.trim() : undefined;
+
+  const stillPresent = remaining.some((candidate) => {
+    if (candidate.fingerprint === workItem.fingerprint) {
+      return true;
+    }
+    const candFile = candidate.filePath?.replace(/\\/g, "/");
+    const candTarget =
+      typeof candidate.metadata?.target === "string" ? candidate.metadata.target.trim() : undefined;
+    return (
+      normalizedFile !== undefined &&
+      candFile === normalizedFile &&
+      workItem.ruleId !== undefined &&
+      candidate.ruleId === workItem.ruleId &&
+      targetMeta !== undefined &&
+      targetMeta.length > 0 &&
+      candTarget === targetMeta
+    );
+  });
+
+  if (stillPresent) {
+    const label = targetMeta ?? workItem.filePath ?? workItem.id;
+    throw new Error(
+      `Docs drift verification failed: issue "${workItem.ruleId ?? "docs"}" (${label}) is still present in ${workItem.filePath ?? "docs"}.`,
+    );
+  }
+
+  return `Docs drift re-check passed for ${workItem.filePath ?? "docs"}.`;
+}
+
 async function runVerifyCommand(
   spec: ShiftVerifyCommand,
   repoPath: string,
@@ -600,6 +658,9 @@ function createShiftHooks(params: {
         }
 
         const notes: string[] = [];
+        if (ctx.workItem.source === WORK_ITEM_SOURCES.docs) {
+          notes.push(await verifyDocsDriftResolved(repoPath, ctx.workItem, options.signal));
+        }
         const verifySpec = resolveVerifyCommandSpec(options, ctx.workItem);
         const verifyRuns = resolveVerifyRunCount(options, ctx.workItem, verifySpec);
         if (verifySpec !== null && verifyRuns >= 1) {

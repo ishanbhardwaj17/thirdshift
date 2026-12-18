@@ -27,6 +27,7 @@ import {
   renderMorningReportMarkdown,
   writeMorningReport,
 } from "../reporting/morning-report.ts";
+import { DocsDriftScout } from "../scouts/docs-drift-scout.ts";
 import {
   FLAKY_PRESETS,
   FlakyTestScout,
@@ -64,7 +65,7 @@ Commands:
   doctor            Validate Node.js version, configuration, and writable state directory
   dry-run           Run the stubbed crash-safe workflow end-to-end without API credentials
   resume <id>       Resume a saved workflow checkpoint by thread ID
-  scan              Scan SonarQube Cloud, local checks, or flaky tests for issues (read-only by default)
+  scan              Scan SonarQube Cloud, local checks, flaky tests, or docs drift (read-only by default)
   status            Inspect queue stats, ledger stats, saved checkpoints, and in-progress items
   run-one           Claim and execute one queued maintenance item end-to-end
   shift             Run the autonomous multi-item overnight shift daemon with PID locking & budgets
@@ -81,7 +82,7 @@ Options:
   --project-key <key>               SonarQube project key (defaults to TARGET_SONAR_PROJECT_KEY)
   --base <branch>                   Base branch override for init / run-one / shift
   --branch <name>                   Optional branch name for scan
-  --scout <sonar|local-check|flaky> Discovery scout for scan / shift --scan (default: sonar)
+  --scout <sonar|local-check|flaky|docs> Discovery scout for scan / shift --scan (default: sonar)
   --check-preset <preset>           Local check preset: auto, tsc, pytest, custom (default: auto)
   --check-cmd <bin>                 Executable for local-check custom preset or override
   --check-arg <arg>                 Argument for local-check command (repeatable)
@@ -89,6 +90,10 @@ Options:
   --flaky-preset <preset>           Flaky scout preset: auto, node-test, pytest, custom (default: auto)
   --flaky-cmd <bin>                 Executable for flaky scout custom preset or override
   --flaky-arg <arg>                 Argument for flaky scout command (repeatable)
+  --docs-path <path>                Explicit doc file/directory for docs drift scout (repeatable)
+  --docs-help-cmd <bin>             Optional command to capture --help output for CLI flag drift
+  --docs-help-arg <arg>             Argument for --docs-help-cmd (repeatable)
+  --docs-cli-name <name>            CLI binary name to match in docs when --docs-help-cmd is set
   --verify-runs <n>                 Consecutive post-fix stability runs for run-one / shift (0-50)
   --enqueue                         Persist discovered scan issues into the local work queue
   --scan                            Run initial discovery scan before starting a shift
@@ -146,7 +151,7 @@ function getRepeatedFlagValues(argv: string[], flag: string): string[] {
 }
 
 interface ParsedScoutFlags {
-  scoutKind: "sonar" | "local-check" | "flaky";
+  scoutKind: "sonar" | "local-check" | "flaky" | "docs";
   checkPreset: CheckPreset;
   checkCmd?: string;
   checkArgs?: string[];
@@ -154,10 +159,33 @@ interface ParsedScoutFlags {
   flakyRuns: number;
   flakyCmd?: string;
   flakyArgs?: string[];
+  docsPaths?: string[];
+  docsHelpCmd?: string;
+  docsHelpArgs?: string[];
+  docsCliName?: string;
 }
 
 const VALID_CHECK_PRESETS = new Set<string>(Object.values(CHECK_PRESETS));
 const VALID_FLAKY_PRESETS = new Set<string>(Object.values(FLAKY_PRESETS));
+const PASSTHROUGH_ARG_FLAGS = new Set<string>([
+  "--check-arg",
+  "--flaky-arg",
+  "--docs-help-arg",
+]);
+
+function hasTopLevelFlag(argv: string[], targets: readonly string[]): boolean {
+  const targetSet = new Set<string>(targets);
+  for (let i = 0; i < argv.length; i += 1) {
+    if (PASSTHROUGH_ARG_FLAGS.has(argv[i])) {
+      i += 1;
+      continue;
+    }
+    if (targetSet.has(argv[i])) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function parseOptionalBoundedIntFlag(
   argv: string[],
@@ -179,9 +207,9 @@ function parseOptionalBoundedIntFlag(
 
 function parseScoutFlags(argv: string[]): ParsedScoutFlags {
   const rawScout = (getFlagValue(argv, "--scout") ?? "sonar").trim().toLowerCase();
-  if (rawScout !== "sonar" && rawScout !== "local-check" && rawScout !== "flaky") {
+  if (rawScout !== "sonar" && rawScout !== "local-check" && rawScout !== "flaky" && rawScout !== "docs") {
     throw new ConfigError(
-      `Invalid --scout value "${rawScout}". Expected "sonar", "local-check", or "flaky".`,
+      `Invalid --scout value "${rawScout}". Expected "sonar", "local-check", "flaky", or "docs".`,
       "--scout",
     );
   }
@@ -229,6 +257,22 @@ function parseScoutFlags(argv: string[]): ParsedScoutFlags {
     );
   }
 
+  const docsPaths = getRepeatedFlagValues(argv, "--docs-path");
+  const docsHelpCmd = getFlagValue(argv, "--docs-help-cmd");
+  const docsHelpArgs = getRepeatedFlagValues(argv, "--docs-help-arg");
+  const docsCliName = getFlagValue(argv, "--docs-cli-name");
+
+  if (
+    docsHelpCmd !== undefined &&
+    docsHelpCmd.trim().length > 0 &&
+    (docsCliName === undefined || docsCliName.trim().length === 0)
+  ) {
+    throw new ConfigError(
+      "Option --docs-help-cmd requires --docs-cli-name <name>.",
+      "--docs-cli-name",
+    );
+  }
+
   return {
     scoutKind: rawScout,
     checkPreset,
@@ -238,6 +282,10 @@ function parseScoutFlags(argv: string[]): ParsedScoutFlags {
     flakyRuns,
     flakyCmd,
     flakyArgs: repeatedFlakyArgs.length > 0 ? repeatedFlakyArgs : undefined,
+    docsPaths: docsPaths.length > 0 ? docsPaths : undefined,
+    docsHelpCmd,
+    docsHelpArgs: docsHelpArgs.length > 0 ? docsHelpArgs : undefined,
+    docsCliName,
   };
 }
 
@@ -247,6 +295,15 @@ function buildFlakyScout(scoutFlags: ParsedScoutFlags): FlakyTestScout {
     command: scoutFlags.flakyCmd,
     args: scoutFlags.flakyArgs,
     runs: scoutFlags.flakyRuns,
+  });
+}
+
+function buildDocsScout(scoutFlags: ParsedScoutFlags): DocsDriftScout {
+  return new DocsDriftScout({
+    paths: scoutFlags.docsPaths,
+    helpCommand: scoutFlags.docsHelpCmd,
+    helpArgs: scoutFlags.docsHelpArgs,
+    cliName: scoutFlags.docsCliName,
   });
 }
 
@@ -552,6 +609,23 @@ async function runScanCommand(argv: string[]): Promise<number> {
     } catch (error: unknown) {
       console.error(
         `Flaky test scan failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 1;
+    }
+  }
+
+  if (scoutFlags.scoutKind === "docs") {
+    const docsScout = buildDocsScout(scoutFlags);
+    console.log(
+      `ThirdShift Docs Drift Scan (repo: ${config.targetRepoPath}${scoutFlags.docsCliName ? `, cli: ${scoutFlags.docsCliName}` : ""})`,
+    );
+    try {
+      const items = await docsScout.discover({ repoPath: config.targetRepoPath });
+      await printDiscoveredAndMaybeEnqueue(items, shouldEnqueue, config.stateDir);
+      return 0;
+    } catch (error: unknown) {
+      console.error(
+        `Docs drift scan failed: ${error instanceof Error ? error.message : String(error)}`,
       );
       return 1;
     }
@@ -895,6 +969,8 @@ async function runShiftCommand(argv: string[]): Promise<number> {
       });
     } else if (scoutFlags.scoutKind === "flaky") {
       scout = buildFlakyScout(scoutFlags);
+    } else if (scoutFlags.scoutKind === "docs") {
+      scout = buildDocsScout(scoutFlags);
     } else if (sonarClient !== undefined) {
       scout = new SonarScout(sonarClient, { projectKey });
     } else {
@@ -1139,12 +1215,12 @@ async function runInitCommand(argv: string[]): Promise<number> {
 }
 
 async function main(argv: string[]): Promise<number> {
-  if (argv.includes("--version") || argv.includes("-v")) {
+  if (hasTopLevelFlag(argv, ["--version", "-v"])) {
     console.log(CLI_VERSION);
     return 0;
   }
 
-  if (argv.length === 0 || argv.includes("--help") || argv.includes("-h")) {
+  if (argv.length === 0 || hasTopLevelFlag(argv, ["--help", "-h"])) {
     console.log(HELP_TEXT);
     return 0;
   }

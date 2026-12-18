@@ -78,6 +78,14 @@ export function buildFixPrompt(workItem: WorkItem, repoPath: string): string {
       "- Do NOT hide the flake by adding test retries, marking the test as skipped/todo, adding arbitrary blind sleeps, or weakening assertions.",
       "- Verify stability by running the affected test multiple consecutive times after your fix.",
     );
+  } else if (workItem.source === WORK_ITEM_SOURCES.docs) {
+    lines.push(
+      "",
+      "Documentation Drift Requirements:",
+      "- Update the documentation to match the actual codebase, file paths, headings, package.json scripts, and CLI flags.",
+      "- Do NOT modify production source code just to match outdated documentation.",
+      "- Keep edits minimal and preserve the existing documentation structure and style.",
+    );
   }
 
   return lines.join("\n");
