@@ -105,6 +105,60 @@ function formatCostLabel(totalCostUsd: number, unknownCostItems: number): string
   return base;
 }
 
+const KNOWN_BRANCH_SOURCES = new Set<string>([
+  "sonar",
+  "check",
+  "flaky",
+  "flake",
+  "docs",
+  "manual",
+]);
+
+function resolveItemSource(item: ShiftRunOneResult): string | undefined {
+  if (typeof item.source === "string" && item.source.trim().length > 0) {
+    return item.source.trim();
+  }
+  if (typeof item.branchName === "string" && item.branchName.startsWith("thirdshift/")) {
+    const rest = item.branchName.slice("thirdshift/".length);
+    const slashIdx = rest.indexOf("/");
+    const candidate = (slashIdx === -1 ? rest : rest.slice(0, slashIdx)).trim().toLowerCase();
+    if (KNOWN_BRANCH_SOURCES.has(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function summarizeItemSources(items: readonly ShiftRunOneResult[]): Array<{ source: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const source = resolveItemSource(item);
+    if (source !== undefined) {
+      counts.set(source, (counts.get(source) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .map(([source, count]) => ({ source, count }))
+    .sort((a, b) => a.source.localeCompare(b.source));
+}
+
+function getSourcePillClass(source: string): string {
+  const normalized = source.toLowerCase();
+  if (normalized === "sonar") return "pill pill-source-sonar";
+  if (normalized === "check") return "pill pill-source-check";
+  if (normalized === "flaky" || normalized === "flake") return "pill pill-source-flaky";
+  if (normalized === "docs") return "pill pill-source-docs";
+  return "pill pill-neutral";
+}
+
+function renderSourceBadgeHtml(item: ShiftRunOneResult): string {
+  const source = resolveItemSource(item);
+  if (source === undefined) {
+    return "";
+  }
+  return `<span class="${getSourcePillClass(source)}">${escapeHtml(source)}</span>`;
+}
+
 function groupItems(items: readonly ShiftRunOneResult[]): {
   shipped: ShiftRunOneResult[];
   skipped: ShiftRunOneResult[];
@@ -130,6 +184,7 @@ function groupItems(items: readonly ShiftRunOneResult[]): {
 export function renderMorningReportMarkdown(input: MorningReportInput): string {
   const { summary, events = [] } = input;
   const { shipped, skipped, failed } = groupItems(summary.items);
+  const sourceCounts = summarizeItemSources(summary.items);
 
   const lines: string[] = [
     `# ThirdShift Morning Handover — \`${summary.shiftId}\``,
@@ -141,6 +196,12 @@ export function renderMorningReportMarkdown(input: MorningReportInput): string {
     `- **Outcomes:** ${summary.succeeded} succeeded, ${summary.skipped} skipped, ${summary.failed} failed (${summary.resumed} resumed, ${summary.itemsAttempted} attempted)`,
     `- **Spend:** ${formatCostLabel(summary.totalCostUsd, summary.unknownCostItems)}`,
   ];
+
+  if (sourceCounts.length > 0) {
+    lines.push(
+      `- **Sources:** ${sourceCounts.map((entry) => `\`${entry.source}\`: ${entry.count}`).join(", ")}`,
+    );
+  }
 
   if (summary.scanStats !== undefined) {
     lines.push(
@@ -154,6 +215,8 @@ export function renderMorningReportMarkdown(input: MorningReportInput): string {
   } else {
     for (const item of shipped) {
       const safeUrl = sanitizeHttpUrl(item.prUrl);
+      const source = resolveItemSource(item);
+      const sourceTag = source ? `[\`${source}\`] ` : "";
       const delivery =
         safeUrl !== null
           ? `[PR #${item.prNumber ?? ""}](${safeUrl})`
@@ -161,7 +224,7 @@ export function renderMorningReportMarkdown(input: MorningReportInput): string {
       const costText =
         item.workerCostUsd !== undefined ? `$${item.workerCostUsd.toFixed(4)}` : "unknown cost";
       lines.push(
-        `- **\`${item.workItemId ?? "unknown"}\`** — ${delivery} · QG: \`${formatQualityGate(item.qualityGateStatus)}\` · ${costText}`,
+        `- ${sourceTag}**\`${item.workItemId ?? "unknown"}\`** — ${delivery} · QG: \`${formatQualityGate(item.qualityGateStatus)}\` · ${costText}`,
       );
     }
   }
@@ -171,8 +234,10 @@ export function renderMorningReportMarkdown(input: MorningReportInput): string {
     lines.push("_No items skipped._");
   } else {
     for (const item of skipped) {
+      const source = resolveItemSource(item);
+      const sourceTag = source ? `[\`${source}\`] ` : "";
       lines.push(
-        `- **\`${item.workItemId ?? "unknown"}\`** — reason: \`${item.skipReason ?? "unspecified"}\` (branch: \`${item.branchName ?? "n/a"}\`)`,
+        `- ${sourceTag}**\`${item.workItemId ?? "unknown"}\`** — reason: \`${item.skipReason ?? "unspecified"}\` (branch: \`${item.branchName ?? "n/a"}\`)`,
       );
     }
   }
@@ -182,9 +247,11 @@ export function renderMorningReportMarkdown(input: MorningReportInput): string {
     lines.push("_No failed items._");
   } else {
     for (const item of failed) {
+      const source = resolveItemSource(item);
+      const sourceTag = source ? `[\`${source}\`] ` : "";
       const codePart = item.errorCode ? `[\`${item.errorCode}\`] ` : "";
       const errorLine = (item.error ?? "Unknown error").replace(/\r?\n/g, " ").slice(0, 240);
-      lines.push(`- **\`${item.workItemId ?? "unknown"}\`** — ${codePart}${errorLine}`);
+      lines.push(`- ${sourceTag}**\`${item.workItemId ?? "unknown"}\`** — ${codePart}${errorLine}`);
     }
   }
 
@@ -223,6 +290,7 @@ function renderShippedItemHtml(item: ShiftRunOneResult): string {
   return `<article class="item-card">
   <div class="item-head">
     <span class="mono item-id">${escapeHtml(item.workItemId ?? "unknown")}</span>
+    ${renderSourceBadgeHtml(item)}
     <span class="pill pill-ok">done</span>
     ${item.resumed ? '<span class="pill pill-neutral">resumed</span>' : ""}
   </div>
@@ -240,6 +308,7 @@ function renderSkippedItemHtml(item: ShiftRunOneResult): string {
   return `<article class="item-card">
   <div class="item-head">
     <span class="mono item-id">${escapeHtml(item.workItemId ?? "unknown")}</span>
+    ${renderSourceBadgeHtml(item)}
     <span class="pill pill-skip">skipped</span>
   </div>
   <div class="item-meta">
@@ -258,6 +327,7 @@ function renderFailedItemHtml(item: ShiftRunOneResult): string {
   return `<article class="item-card">
   <div class="item-head">
     <span class="mono item-id">${escapeHtml(item.workItemId ?? "unknown")}</span>
+    ${renderSourceBadgeHtml(item)}
     <span class="pill pill-fail">failed</span>
     ${codeBadge}
   </div>
@@ -356,6 +426,11 @@ code { background: var(--surface-2); padding: 0.12rem 0.35rem; border-radius: 4p
 .pill-skip { background: var(--skip-bg); color: var(--skip-fg); }
 .pill-fail { background: var(--fail-bg); color: var(--fail-fg); }
 .pill-neutral { background: var(--neutral-bg); color: var(--neutral-fg); }
+.pill-source-sonar { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; }
+.pill-source-check { background: rgba(167, 139, 250, 0.15); color: #c4b5fd; }
+.pill-source-flaky { background: rgba(251, 191, 36, 0.15); color: #fde68a; }
+.pill-source-docs { background: rgba(45, 212, 191, 0.15); color: #5eead4; }
+.source-strip { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin: -0.5rem 0 1.25rem; font-size: 0.84rem; color: var(--muted); }
 .muted, .empty { color: var(--muted); font-size: 0.9rem; }
 .error-details, .timeline-box { margin-top: 0.4rem; }
 .error-details summary, .timeline-box summary { cursor: pointer; color: var(--muted); font-size: 0.86rem; }
@@ -371,6 +446,17 @@ tr:last-child td { border-bottom: none; }
 export function renderMorningReportHtml(input: MorningReportInput): string {
   const { summary, events = [] } = input;
   const { shipped, skipped, failed } = groupItems(summary.items);
+  const sourceCounts = summarizeItemSources(summary.items);
+
+  const sourceStripHtml =
+    sourceCounts.length > 0
+      ? `<div class="source-strip" aria-label="Items by source"><span>Sources:</span>${sourceCounts
+          .map(
+            (entry) =>
+              `<span class="${getSourcePillClass(entry.source)}">${escapeHtml(entry.source)}: ${escapeHtml(String(entry.count))}</span>`,
+          )
+          .join("")}</div>`
+      : "";
 
   const unknownBadge =
     summary.unknownCostItems > 0
@@ -442,6 +528,7 @@ export function renderMorningReportHtml(input: MorningReportInput): string {
         <div class="kpi-sub">${summary.unknownCostItems > 0 ? "Includes items without reported cost" : "All item costs reported"}</div>
       </div>
     </section>
+    ${sourceStripHtml}
 
     <section id="shipped">
       <h2>Opened PRs &amp; Local Commits (${shipped.length})</h2>

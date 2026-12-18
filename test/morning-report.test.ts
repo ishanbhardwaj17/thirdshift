@@ -227,4 +227,55 @@ describe("morning-report helpers & rendering", () => {
       /was not found/,
     );
   });
+
+  it("renders per-source pills and source summary for mixed sonar/check/flaky/docs items safely", () => {
+    const mixed = makeRealisticSummary({
+      items: [
+        {
+          status: SHIFT_RUN_STATUSES.done,
+          source: "sonar",
+          workItemId: "item-sonar",
+          branchName: "thirdshift/sonar/s123-1",
+          commitSha: "aaaa1111",
+          qualityGateStatus: "OK",
+        },
+        {
+          status: SHIFT_RUN_STATUSES.done,
+          source: "check",
+          workItemId: "item-check",
+          branchName: "thirdshift/check/ts2345-2",
+          commitSha: "bbbb2222",
+        },
+        {
+          status: SHIFT_RUN_STATUSES.skipped,
+          source: "flaky",
+          workItemId: "item-flaky",
+          branchName: "thirdshift/flaky/flaky-test-3",
+          skipReason: "no_changes",
+        },
+        {
+          status: SHIFT_RUN_STATUSES.failed,
+          source: "docs",
+          workItemId: "item-docs",
+          branchName: "thirdshift/docs/docs-broken-link-4",
+          error: "Broken link still present",
+        },
+      ],
+    });
+
+    const html = renderMorningReportHtml({ summary: mixed, events: [] });
+    const md = renderMorningReportMarkdown({ summary: mixed, events: [] });
+
+    assert.match(html, /pill-source-sonar/);
+    assert.match(html, /pill-source-check/);
+    assert.match(html, /pill-source-flaky/);
+    assert.match(html, /pill-source-docs/);
+    assert.match(html, /sonar: 1/);
+    assert.match(html, /docs: 1/);
+    assert.doesNotMatch(html, /<script/i);
+
+    assert.match(md, /\*\*Sources:\*\* `check`: 1, `docs`: 1, `flaky`: 1, `sonar`: 1/);
+    assert.match(md, /\[`sonar`\] \*\*`item-sonar`\*\*/);
+    assert.match(md, /\[`docs`\] \*\*`item-docs`\*\*/);
+  });
 });

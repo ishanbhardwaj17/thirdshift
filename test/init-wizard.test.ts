@@ -118,7 +118,7 @@ describe("runInitWizard", () => {
     assert.equal(parsed.defaults.baseBranch, "main");
   });
 
-  it("CLI `thirdshift init --yes` works end-to-end against a temp directory", async (t) => {
+  it("CLI `thirdshift init --yes` works end-to-end against a temp directory with `--scout all`", async (t) => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "thirdshift-init-cli-"));
     t.after(async () => {
       await rm(tempDir, { recursive: true, force: true });
@@ -126,11 +126,12 @@ describe("runInitWizard", () => {
 
     const { stdout } = await execFileAsync(
       process.execPath,
-      [CLI_ENTRY, "init", "--yes", "--dir", tempDir, "--scout", "local-check"],
+      [CLI_ENTRY, "init", "--yes", "--dir", tempDir, "--scout", "all"],
       { windowsHide: true },
     );
 
     assert.match(stdout, /ThirdShift Init/);
     assert.match(stdout, /Created configuration:/);
+    assert.match(stdout, /thirdshift scan --scout all --repo \./);
   });
 });

@@ -1387,12 +1387,14 @@ export class DocsDriftScout implements Scout {
         metadata.helpArgs = [...this.options.helpArgs];
       }
 
+      const cleanTitleMsg = safeMessage.length > 100 ? `${safeMessage.slice(0, 97)}...` : safeMessage;
+
       return {
         fingerprint: buildDocsDriftFingerprint(finding),
         source: WORK_ITEM_SOURCES.docs,
         type: WORK_ITEM_TYPES.maintainability,
         severity: finding.severity,
-        title: `[${finding.ruleId}] ${finding.filePath}:${finding.line}${finding.target ? ` (${finding.target})` : ""}`,
+        title: `[${finding.ruleId}] ${cleanTitleMsg}`,
         description: safeMessage,
         filePath: finding.filePath,
         line: finding.line,

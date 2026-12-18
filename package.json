@@ -1,6 +1,6 @@
 {
   "name": "thirdshift",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Autonomous overnight repository maintenance crew powered by Future AGI Omega and Sonar Tirion",
   "type": "module",
   "engines": {

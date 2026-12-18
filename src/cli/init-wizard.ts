@@ -8,10 +8,20 @@ import {
 } from "../scouts/local-check-scout.ts";
 import { atomicWriteFile } from "../utils/atomic-fs.ts";
 
+export const INIT_SCOUT_CHOICES = [
+  "all",
+  "local-check",
+  "sonar",
+  "flaky",
+  "docs",
+] as const;
+
+export type InitScoutChoice = (typeof INIT_SCOUT_CHOICES)[number];
+
 export interface InitOptions {
   targetDir: string;
   projectKey?: string;
-  scout?: "sonar" | "local-check";
+  scout?: InitScoutChoice;
   checkPreset?: CheckPreset;
   baseBranch?: string;
   stateDir?: string;
@@ -91,7 +101,7 @@ function buildEnvExampleContent(projectKey: string): string {
 }
 
 function buildNextStepsSummary(params: {
-  scout: "sonar" | "local-check";
+  scout: InitScoutChoice;
   checkPreset: CheckPreset;
   projectKey: string;
   configPath: string;
@@ -108,10 +118,18 @@ function buildNextStepsSummary(params: {
     );
   }
 
-  const scanCmd =
-    params.scout === "local-check"
-      ? `thirdshift scan --scout local-check --check-preset ${params.checkPreset} --repo .`
-      : `thirdshift scan --project-key ${params.projectKey || "<project-key>"}`;
+  let scanCmd: string;
+  if (params.scout === "local-check") {
+    scanCmd = `thirdshift scan --scout local-check --check-preset ${params.checkPreset} --repo .`;
+  } else if (params.scout === "sonar") {
+    scanCmd = `thirdshift scan --project-key ${params.projectKey || "<project-key>"}`;
+  } else if (params.scout === "flaky") {
+    scanCmd = "thirdshift scan --scout flaky --repo .";
+  } else if (params.scout === "docs") {
+    scanCmd = "thirdshift scan --scout docs --repo .";
+  } else {
+    scanCmd = "thirdshift scan --scout all --repo .";
+  }
 
   lines.push(
     "Next steps:",
@@ -131,7 +149,7 @@ export async function runInitWizard(options: InitOptions): Promise<InitResult> {
     options.nonInteractive !== true &&
     (options.promptImpl !== undefined || Boolean(process.stdin.isTTY));
 
-  let scout: "sonar" | "local-check" = options.scout ?? "local-check";
+  let scout: InitScoutChoice = options.scout ?? "local-check";
   let checkPreset: CheckPreset =
     options.checkPreset ?? (detectedPreset ?? CHECK_PRESETS.auto);
   let projectKey = options.projectKey?.trim() ?? "";
@@ -153,19 +171,20 @@ export async function runInitWizard(options: InitOptions): Promise<InitResult> {
     try {
       const scoutChoice = await askChoice(
         ask,
-        `Default scout (local-check/sonar) [${scout}]: `,
-        ["local-check", "sonar"],
+        `Default scout (all/local-check/sonar/flaky/docs) [${scout}]: `,
+        INIT_SCOUT_CHOICES,
         scout,
       );
-      scout = scoutChoice as "sonar" | "local-check";
+      scout = scoutChoice as InitScoutChoice;
 
-      if (scout === "sonar") {
+      if (scout === "sonar" || scout === "all") {
         projectKey = await askText(
           ask,
           `SonarQube project key [${projectKey || "optional"}]: `,
           projectKey,
         );
-      } else {
+      }
+      if (scout === "local-check" || scout === "all") {
         const presetChoice = await askChoice(
           ask,
           `Local check preset (auto/tsc/pytest/custom) [${checkPreset}]: `,

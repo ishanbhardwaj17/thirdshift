@@ -186,7 +186,7 @@ All persistent state lives under `state/` (gitignored except `.gitkeep`), and al
 
 Append-only JSONL to guarantee external side effects never duplicate after a crash:
 
-```json
+```jsonl
 {"key":"branch:sonar-AZ1x9k2","action":"CREATE_BRANCH","status":"DONE","timestamp":"2026-12-18T03:10:00.000Z"}
 {"key":"pr:sonar-AZ1x9k2","action":"CREATE_PR","status":"DONE","meta":{"prUrl":"https://github.com/user/repo/pull/14"},"timestamp":"2026-12-18T03:15:22.000Z"}
 ```

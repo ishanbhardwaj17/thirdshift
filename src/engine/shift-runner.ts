@@ -25,6 +25,7 @@ import {
   WORK_ITEM_SOURCES,
   WORK_ITEM_STATUSES,
   type WorkItem,
+  type WorkItemSource,
 } from "../state/work-item.ts";
 import { WorkQueue } from "../state/work-queue.ts";
 import { atomicWriteJson } from "../utils/atomic-fs.ts";
@@ -125,6 +126,7 @@ export interface ShiftRunnerOptions {
 
 export interface ShiftRunOneResult {
   status: ShiftRunStatus;
+  source?: WorkItemSource;
   threadId?: string;
   workItemId?: string;
   resumed?: boolean;
@@ -978,6 +980,7 @@ export async function runOneShiftItem(options: ShiftRunnerOptions): Promise<Shif
 
   const runSummary: ShiftRunOneResult = {
     status: finalStatus,
+    source: workItem.source,
     threadId,
     workItemId: workItem.id,
     resumed: isResume,

@@ -1,10 +1,15 @@
 #!/usr/bin/env node
 
+import { readFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import path from "node:path";
 import { GitHubPrAdapter } from "../adapters/github-pr.ts";
 import { SonarApiError, SonarClient } from "../adapters/sonar-client.ts";
-import { runInitWizard } from "../cli/init-wizard.ts";
+import {
+  INIT_SCOUT_CHOICES,
+  runInitWizard,
+  type InitScoutChoice,
+} from "../cli/init-wizard.ts";
 import { ConfigError, loadConfig, type ConfigOverrides } from "../config/load-config.ts";
 import { CheckpointError, CheckpointSaver, sanitizeThreadId } from "../engine/checkpoint-saver.ts";
 import { LockError } from "../engine/process-lock.ts";
@@ -27,6 +32,11 @@ import {
   renderMorningReportMarkdown,
   writeMorningReport,
 } from "../reporting/morning-report.ts";
+import {
+  CompositeScout,
+  type CompositeScoutEntry,
+  type CompositeScoutReport,
+} from "../scouts/composite-scout.ts";
 import { DocsDriftScout } from "../scouts/docs-drift-scout.ts";
 import {
   FLAKY_PRESETS,
@@ -51,7 +61,20 @@ import {
 import { WorkQueue } from "../state/work-queue.ts";
 import { atomicWriteFile } from "../utils/atomic-fs.ts";
 
-const CLI_VERSION = "0.1.0";
+function loadCliVersion(): string {
+  try {
+    const raw = readFileSync(new URL("../../package.json", import.meta.url), "utf8");
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim().length > 0) {
+      return parsed.version.trim();
+    }
+  } catch {
+    return "0.2.0";
+  }
+  return "0.2.0";
+}
+
+const CLI_VERSION = loadCliVersion();
 const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 18;
 
@@ -82,7 +105,7 @@ Options:
   --project-key <key>               SonarQube project key (defaults to TARGET_SONAR_PROJECT_KEY)
   --base <branch>                   Base branch override for init / run-one / shift
   --branch <name>                   Optional branch name for scan
-  --scout <sonar|local-check|flaky|docs> Discovery scout for scan / shift --scan (default: sonar)
+  --scout <spec>                    Scout spec for init/scan/shift: sonar, local-check, flaky, docs, all, or comma list (default: sonar)
   --check-preset <preset>           Local check preset: auto, tsc, pytest, custom (default: auto)
   --check-cmd <bin>                 Executable for local-check custom preset or override
   --check-arg <arg>                 Argument for local-check command (repeatable)
@@ -150,8 +173,12 @@ function getRepeatedFlagValues(argv: string[], flag: string): string[] {
   return values;
 }
 
+type SingleScoutKind = "sonar" | "local-check" | "flaky" | "docs";
+
 interface ParsedScoutFlags {
-  scoutKind: "sonar" | "local-check" | "flaky" | "docs";
+  rawSpec: string;
+  isAll: boolean;
+  scoutKinds: SingleScoutKind[];
   checkPreset: CheckPreset;
   checkCmd?: string;
   checkArgs?: string[];
@@ -165,6 +192,8 @@ interface ParsedScoutFlags {
   docsCliName?: string;
 }
 
+const VALID_SINGLE_SCOUTS = new Set<string>(["sonar", "local-check", "flaky", "docs"]);
+const VALID_INIT_SCOUTS = new Set<string>(INIT_SCOUT_CHOICES);
 const VALID_CHECK_PRESETS = new Set<string>(Object.values(CHECK_PRESETS));
 const VALID_FLAKY_PRESETS = new Set<string>(Object.values(FLAKY_PRESETS));
 const PASSTHROUGH_ARG_FLAGS = new Set<string>([
@@ -205,14 +234,43 @@ function parseOptionalBoundedIntFlag(
   return parsed;
 }
 
+function parseScoutSpec(rawSpec: string): { isAll: boolean; scoutKinds: SingleScoutKind[] } {
+  const normalized = rawSpec.trim().toLowerCase();
+  if (normalized === "all") {
+    return {
+      isAll: true,
+      scoutKinds: ["sonar", "local-check", "flaky", "docs"],
+    };
+  }
+
+  const parts = normalized.split(",");
+  const kinds: SingleScoutKind[] = [];
+  const seen = new Set<string>();
+
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+    if (part.length === 0 || !VALID_SINGLE_SCOUTS.has(part)) {
+      throw new ConfigError(
+        `Invalid --scout value "${rawSpec}". Expected "sonar", "local-check", "flaky", "docs", "all", or a comma-separated list.`,
+        "--scout",
+      );
+    }
+    if (seen.has(part)) {
+      throw new ConfigError(
+        `Duplicate scout "${part}" in --scout "${rawSpec}".`,
+        "--scout",
+      );
+    }
+    seen.add(part);
+    kinds.push(part as SingleScoutKind);
+  }
+
+  return { isAll: false, scoutKinds: kinds };
+}
+
 function parseScoutFlags(argv: string[]): ParsedScoutFlags {
   const rawScout = (getFlagValue(argv, "--scout") ?? "sonar").trim().toLowerCase();
-  if (rawScout !== "sonar" && rawScout !== "local-check" && rawScout !== "flaky" && rawScout !== "docs") {
-    throw new ConfigError(
-      `Invalid --scout value "${rawScout}". Expected "sonar", "local-check", "flaky", or "docs".`,
-      "--scout",
-    );
-  }
+  const { isAll, scoutKinds } = parseScoutSpec(rawScout);
 
   const rawPreset = (getFlagValue(argv, "--check-preset") ?? CHECK_PRESETS.auto)
     .trim()
@@ -274,7 +332,9 @@ function parseScoutFlags(argv: string[]): ParsedScoutFlags {
   }
 
   return {
-    scoutKind: rawScout,
+    rawSpec: rawScout,
+    isAll,
+    scoutKinds,
     checkPreset,
     checkCmd,
     checkArgs: repeatedArgs.length > 0 ? repeatedArgs : undefined,
@@ -287,6 +347,14 @@ function parseScoutFlags(argv: string[]): ParsedScoutFlags {
     docsHelpArgs: docsHelpArgs.length > 0 ? docsHelpArgs : undefined,
     docsCliName,
   };
+}
+
+function buildLocalCheckScout(scoutFlags: ParsedScoutFlags): LocalCheckScout {
+  return new LocalCheckScout({
+    preset: scoutFlags.checkPreset,
+    command: scoutFlags.checkCmd,
+    args: scoutFlags.checkArgs,
+  });
 }
 
 function buildFlakyScout(scoutFlags: ParsedScoutFlags): FlakyTestScout {
@@ -305,6 +373,76 @@ function buildDocsScout(scoutFlags: ParsedScoutFlags): DocsDriftScout {
     helpArgs: scoutFlags.docsHelpArgs,
     cliName: scoutFlags.docsCliName,
   });
+}
+
+function buildCompositeScoutFromFlags(params: {
+  scoutFlags: ParsedScoutFlags;
+  sonarClient?: SonarClient;
+  projectKey: string;
+  branch?: string;
+}): CompositeScout {
+  const { scoutFlags, sonarClient, projectKey, branch } = params;
+  const entries: CompositeScoutEntry[] = [];
+  const preSkipped: CompositeScoutReport[] = [];
+
+  for (const kind of scoutFlags.scoutKinds) {
+    if (kind === "sonar") {
+      if (sonarClient !== undefined && projectKey.length > 0) {
+        entries.push({
+          name: "sonar",
+          scout: new SonarScout(sonarClient, { projectKey, branch }),
+          optional: scoutFlags.isAll,
+        });
+      } else if (scoutFlags.isAll) {
+        preSkipped.push({
+          scoutName: "sonar",
+          discovered: 0,
+          skippedReason: "SONAR_TOKEN or project key not configured",
+        });
+      } else {
+        throw new ConfigError(
+          "Scout \"sonar\" requires SONAR_TOKEN and a project key (--project-key or TARGET_SONAR_PROJECT_KEY).",
+          "--scout",
+        );
+      }
+    } else if (kind === "local-check") {
+      entries.push({
+        name: "local-check",
+        scout: buildLocalCheckScout(scoutFlags),
+        optional: scoutFlags.isAll,
+      });
+    } else if (kind === "flaky") {
+      entries.push({
+        name: "flaky",
+        scout: buildFlakyScout(scoutFlags),
+        optional: scoutFlags.isAll,
+      });
+    } else {
+      entries.push({
+        name: "docs",
+        scout: buildDocsScout(scoutFlags),
+        optional: false,
+      });
+    }
+  }
+
+  return new CompositeScout(entries, preSkipped);
+}
+
+function printScoutBreakdown(reports: readonly CompositeScoutReport[]): void {
+  if (reports.length === 0) {
+    return;
+  }
+  console.log("  Scout Breakdown:");
+  for (const report of reports) {
+    if (report.skippedReason !== undefined) {
+      console.log(`    - ${report.scoutName}: skipped (${report.skippedReason})`);
+    } else if (report.error !== undefined) {
+      console.log(`    - ${report.scoutName}: error (${report.error})`);
+    } else {
+      console.log(`    - ${report.scoutName}: ${report.discovered} finding(s)`);
+    }
+  }
 }
 
 async function verifyWritableDirectory(dirPath: string): Promise<void> {
@@ -576,12 +714,54 @@ async function runScanCommand(argv: string[]): Promise<number> {
     throw error;
   }
 
-  if (scoutFlags.scoutKind === "local-check") {
-    const localScout = new LocalCheckScout({
-      preset: scoutFlags.checkPreset,
-      command: scoutFlags.checkCmd,
-      args: scoutFlags.checkArgs,
-    });
+  const projectKey = (projectKeyFlag ?? config.targetSonarProjectKey).trim();
+  const sonarClient =
+    config.sonarToken !== null && projectKey.length > 0
+      ? new SonarClient({ token: config.sonarToken })
+      : undefined;
+
+  if (scoutFlags.isAll || scoutFlags.scoutKinds.length > 1) {
+    let composite: CompositeScout;
+    try {
+      composite = buildCompositeScoutFromFlags({
+        scoutFlags,
+        sonarClient,
+        projectKey,
+        branch: branchFlag,
+      });
+    } catch (error: unknown) {
+      if (error instanceof ConfigError) {
+        console.error(`Configuration error (${error.field}): ${error.message}`);
+        return 1;
+      }
+      throw error;
+    }
+
+    console.log(
+      `ThirdShift Multi-Scout Scan (repo: ${config.targetRepoPath}, scouts: ${scoutFlags.rawSpec})`,
+    );
+    try {
+      const items = await composite.discover({
+        repoPath: config.targetRepoPath,
+        projectKey: projectKey.length > 0 ? projectKey : undefined,
+        branch: branchFlag,
+      });
+      printScoutBreakdown(composite.getLastRunReports());
+      await printDiscoveredAndMaybeEnqueue(items, shouldEnqueue, config.stateDir);
+      return 0;
+    } catch (error: unknown) {
+      printScoutBreakdown(composite.getLastRunReports());
+      console.error(
+        `Multi-scout scan failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return 1;
+    }
+  }
+
+  const singleKind = scoutFlags.scoutKinds[0];
+
+  if (singleKind === "local-check") {
+    const localScout = buildLocalCheckScout(scoutFlags);
     console.log(
       `ThirdShift Local Check Scan (repo: ${config.targetRepoPath}, preset: ${scoutFlags.checkPreset})`,
     );
@@ -597,7 +777,7 @@ async function runScanCommand(argv: string[]): Promise<number> {
     }
   }
 
-  if (scoutFlags.scoutKind === "flaky") {
+  if (singleKind === "flaky") {
     const flakyScout = buildFlakyScout(scoutFlags);
     console.log(
       `ThirdShift Flaky Test Scan (repo: ${config.targetRepoPath}, preset: ${scoutFlags.flakyPreset}, runs: ${scoutFlags.flakyRuns})`,
@@ -614,7 +794,7 @@ async function runScanCommand(argv: string[]): Promise<number> {
     }
   }
 
-  if (scoutFlags.scoutKind === "docs") {
+  if (singleKind === "docs") {
     const docsScout = buildDocsScout(scoutFlags);
     console.log(
       `ThirdShift Docs Drift Scan (repo: ${config.targetRepoPath}${scoutFlags.docsCliName ? `, cli: ${scoutFlags.docsCliName}` : ""})`,
@@ -636,7 +816,6 @@ async function runScanCommand(argv: string[]): Promise<number> {
     return 1;
   }
 
-  const projectKey = (projectKeyFlag ?? config.targetSonarProjectKey).trim();
   if (projectKey.length === 0) {
     console.error(
       "Missing SonarQube project key. Pass --project-key <key> or set TARGET_SONAR_PROJECT_KEY.",
@@ -961,23 +1140,36 @@ async function runShiftCommand(argv: string[]): Promise<number> {
 
   let scout: Scout | undefined;
   if (scanBeforeShift) {
-    if (scoutFlags.scoutKind === "local-check") {
-      scout = new LocalCheckScout({
-        preset: scoutFlags.checkPreset,
-        command: scoutFlags.checkCmd,
-        args: scoutFlags.checkArgs,
-      });
-    } else if (scoutFlags.scoutKind === "flaky") {
-      scout = buildFlakyScout(scoutFlags);
-    } else if (scoutFlags.scoutKind === "docs") {
-      scout = buildDocsScout(scoutFlags);
-    } else if (sonarClient !== undefined) {
-      scout = new SonarScout(sonarClient, { projectKey });
+    if (scoutFlags.isAll || scoutFlags.scoutKinds.length > 1) {
+      try {
+        scout = buildCompositeScoutFromFlags({
+          scoutFlags,
+          sonarClient,
+          projectKey,
+        });
+      } catch (error: unknown) {
+        if (error instanceof ConfigError) {
+          console.error(`Configuration error (${error.field}): ${error.message}`);
+          return 1;
+        }
+        throw error;
+      }
     } else {
-      console.error(
-        "Cannot run --scan with --scout sonar without SONAR_TOKEN and a project key (--project-key or TARGET_SONAR_PROJECT_KEY).",
-      );
-      return 1;
+      const singleKind = scoutFlags.scoutKinds[0];
+      if (singleKind === "local-check") {
+        scout = buildLocalCheckScout(scoutFlags);
+      } else if (singleKind === "flaky") {
+        scout = buildFlakyScout(scoutFlags);
+      } else if (singleKind === "docs") {
+        scout = buildDocsScout(scoutFlags);
+      } else if (sonarClient !== undefined) {
+        scout = new SonarScout(sonarClient, { projectKey });
+      } else {
+        console.error(
+          "Cannot run --scan with --scout sonar without SONAR_TOKEN and a project key (--project-key or TARGET_SONAR_PROJECT_KEY).",
+        );
+        return 1;
+      }
     }
   }
 
@@ -1177,8 +1369,10 @@ async function runInitCommand(argv: string[]): Promise<number> {
   const createEnvExample = !argv.includes("--no-env-example");
 
   const rawScout = getFlagValue(argv, "--scout")?.trim().toLowerCase();
-  if (rawScout !== undefined && rawScout !== "sonar" && rawScout !== "local-check") {
-    console.error(`Invalid --scout value "${rawScout}". Expected "sonar" or "local-check".`);
+  if (rawScout !== undefined && !VALID_INIT_SCOUTS.has(rawScout)) {
+    console.error(
+      `Invalid --scout value "${rawScout}". Expected one of: ${INIT_SCOUT_CHOICES.join(", ")}.`,
+    );
     return 1;
   }
 
@@ -1193,7 +1387,7 @@ async function runInitCommand(argv: string[]): Promise<number> {
   const result = await runInitWizard({
     targetDir,
     projectKey,
-    scout: rawScout as "sonar" | "local-check" | undefined,
+    scout: rawScout as InitScoutChoice | undefined,
     checkPreset: rawPreset as CheckPreset | undefined,
     baseBranch,
     stateDir,
