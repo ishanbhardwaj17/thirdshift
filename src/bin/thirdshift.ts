@@ -686,6 +686,27 @@ async function printDiscoveredAndMaybeEnqueue(
   }
 }
 
+async function runOfflineScoutScan(params: {
+  header: string;
+  failureLabel: string;
+  scout: Scout;
+  repoPath: string;
+  shouldEnqueue: boolean;
+  stateDir: string;
+}): Promise<number> {
+  console.log(params.header);
+  try {
+    const items = await params.scout.discover({ repoPath: params.repoPath });
+    await printDiscoveredAndMaybeEnqueue(items, params.shouldEnqueue, params.stateDir);
+    return 0;
+  } catch (error: unknown) {
+    console.error(
+      `${params.failureLabel}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return 1;
+  }
+}
+
 async function runScanCommand(argv: string[]): Promise<number> {
   const repoFlag = getFlagValue(argv, "--repo");
   const stateDirFlag = getFlagValue(argv, "--state-dir");
@@ -761,54 +782,36 @@ async function runScanCommand(argv: string[]): Promise<number> {
   const singleKind = scoutFlags.scoutKinds[0];
 
   if (singleKind === "local-check") {
-    const localScout = buildLocalCheckScout(scoutFlags);
-    console.log(
-      `ThirdShift Local Check Scan (repo: ${config.targetRepoPath}, preset: ${scoutFlags.checkPreset})`,
-    );
-    try {
-      const items = await localScout.discover({ repoPath: config.targetRepoPath });
-      await printDiscoveredAndMaybeEnqueue(items, shouldEnqueue, config.stateDir);
-      return 0;
-    } catch (error: unknown) {
-      console.error(
-        `Local check scan failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return 1;
-    }
+    return runOfflineScoutScan({
+      header: `ThirdShift Local Check Scan (repo: ${config.targetRepoPath}, preset: ${scoutFlags.checkPreset})`,
+      failureLabel: "Local check scan failed",
+      scout: buildLocalCheckScout(scoutFlags),
+      repoPath: config.targetRepoPath,
+      shouldEnqueue,
+      stateDir: config.stateDir,
+    });
   }
 
   if (singleKind === "flaky") {
-    const flakyScout = buildFlakyScout(scoutFlags);
-    console.log(
-      `ThirdShift Flaky Test Scan (repo: ${config.targetRepoPath}, preset: ${scoutFlags.flakyPreset}, runs: ${scoutFlags.flakyRuns})`,
-    );
-    try {
-      const items = await flakyScout.discover({ repoPath: config.targetRepoPath });
-      await printDiscoveredAndMaybeEnqueue(items, shouldEnqueue, config.stateDir);
-      return 0;
-    } catch (error: unknown) {
-      console.error(
-        `Flaky test scan failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return 1;
-    }
+    return runOfflineScoutScan({
+      header: `ThirdShift Flaky Test Scan (repo: ${config.targetRepoPath}, preset: ${scoutFlags.flakyPreset}, runs: ${scoutFlags.flakyRuns})`,
+      failureLabel: "Flaky test scan failed",
+      scout: buildFlakyScout(scoutFlags),
+      repoPath: config.targetRepoPath,
+      shouldEnqueue,
+      stateDir: config.stateDir,
+    });
   }
 
   if (singleKind === "docs") {
-    const docsScout = buildDocsScout(scoutFlags);
-    console.log(
-      `ThirdShift Docs Drift Scan (repo: ${config.targetRepoPath}${scoutFlags.docsCliName ? `, cli: ${scoutFlags.docsCliName}` : ""})`,
-    );
-    try {
-      const items = await docsScout.discover({ repoPath: config.targetRepoPath });
-      await printDiscoveredAndMaybeEnqueue(items, shouldEnqueue, config.stateDir);
-      return 0;
-    } catch (error: unknown) {
-      console.error(
-        `Docs drift scan failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return 1;
-    }
+    return runOfflineScoutScan({
+      header: `ThirdShift Docs Drift Scan (repo: ${config.targetRepoPath}${scoutFlags.docsCliName ? `, cli: ${scoutFlags.docsCliName}` : ""})`,
+      failureLabel: "Docs drift scan failed",
+      scout: buildDocsScout(scoutFlags),
+      repoPath: config.targetRepoPath,
+      shouldEnqueue,
+      stateDir: config.stateDir,
+    });
   }
 
   if (config.sonarToken === null) {

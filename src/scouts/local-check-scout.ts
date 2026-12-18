@@ -1,6 +1,4 @@
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { access, stat } from "node:fs/promises";
+import type { spawn } from "node:child_process";
 import path from "node:path";
 import { buildWorkerEnv } from "../engine/shift-runner.ts";
 import {
@@ -11,9 +9,15 @@ import {
   type WorkItemSeverity,
   type WorkItemType,
 } from "../state/work-item.ts";
-import { terminateChildProcessTree } from "../utils/process-tree.ts";
+import { runSubprocess } from "../utils/run-command.ts";
 import { redactSensitiveText } from "../workers/tirion-worker.ts";
 import type { Scout, ScoutContext } from "./scout.ts";
+import {
+  isDirectoryPath,
+  normalizeRelativeFilePath,
+  pathExists,
+  shortSha256,
+} from "./scout-utils.ts";
 
 export const CHECK_PRESETS = {
   auto: "auto",
@@ -59,49 +63,8 @@ const PYTEST_FAILED_SUMMARY_PATTERN = /^FAILED ([^\s:]+)(?:::([^\s]+))?(?: - ([^
 const PYTEST_LOCATION_PATTERN = /^([^:\r\n]+\.py):(\d+): ([^\r\n]+)$/;
 const PYTEST_FILE_LINE_PATTERN = /File "([^"\r\n]+\.py)", line (\d+)/;
 
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function isDir(targetPath: string): Promise<boolean> {
-  try {
-    return (await stat(targetPath)).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function normalizeRelativePath(rawFilePath: string, repoPath: string): string {
-  const cleaned = rawFilePath.trim().replace(/^["']|["']$/g, "");
-  const resolvedRepo = path.resolve(repoPath);
-
-  let normalized = cleaned;
-  const isAbsolute =
-    path.isAbsolute(cleaned) || /^[A-Za-z]:[\\/]/.test(cleaned);
-
-  if (isAbsolute) {
-    const rel = path.relative(resolvedRepo, path.resolve(cleaned));
-    if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      normalized = rel;
-    }
-  } else {
-    let repoPosix = resolvedRepo.replace(/\\/g, "/");
-    while (repoPosix.endsWith("/")) {
-      repoPosix = repoPosix.slice(0, -1);
-    }
-    const cleanPosix = cleaned.replace(/\\/g, "/");
-    if (cleanPosix.toLowerCase().startsWith(`${repoPosix.toLowerCase()}/`)) {
-      normalized = cleanPosix.slice(repoPosix.length + 1);
-    }
-  }
-
-  return normalized.replace(/\\/g, "/").replace(/^\.\//, "");
-}
+const normalizeRelativePath = normalizeRelativeFilePath;
+const isDir = isDirectoryPath;
 
 export function parseTscOutput(output: string, repoPath: string): ParsedCheckFinding[] {
   const findings: ParsedCheckFinding[] = [];
@@ -433,51 +396,10 @@ export async function detectCheckPreset(repoPath: string): Promise<DetectedCheck
 
 export function buildLocalCheckFingerprint(finding: ParsedCheckFinding, preset: string): string {
   const normalizedMsg = finding.message.replace(/\s+/g, " ").trim();
-  const msgHash = createHash("sha256").update(normalizedMsg, "utf8").digest("hex").slice(0, 12);
+  const msgHash = shortSha256(normalizedMsg, 12);
   const rule = finding.ruleId ?? "check";
   const line = finding.line ?? 0;
   return `check:${preset}:${rule}:${finding.filePath}:${line}:${msgHash}`;
-}
-
-class BoundedOutput {
-  private readonly maxBytes: number;
-  private chunks: Buffer[] = [];
-  private byteLength = 0;
-  private truncated = false;
-
-  constructor(maxBytes: number) {
-    this.maxBytes = Math.max(128, maxBytes);
-  }
-
-  append(chunk: Buffer): void {
-    if (this.truncated) {
-      return;
-    }
-    const remaining = this.maxBytes - this.byteLength;
-    if (chunk.byteLength <= remaining) {
-      this.chunks.push(chunk);
-      this.byteLength += chunk.byteLength;
-      return;
-    }
-    if (remaining > 0) {
-      this.chunks.push(chunk.subarray(0, remaining));
-      this.byteLength += remaining;
-    }
-    this.truncated = true;
-  }
-
-  toString(): string {
-    const text = Buffer.concat(this.chunks).toString("utf8");
-    return this.truncated ? `${text}\n[output truncated]` : text;
-  }
-}
-
-function getErrorCode(error: unknown): string | undefined {
-  if (typeof error === "object" && error !== null && "code" in error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === "string" ? code : undefined;
-  }
-  return undefined;
 }
 
 export class LocalCheckScout implements Scout {
@@ -569,7 +491,6 @@ export class LocalCheckScout implements Scout {
     const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxOutputBytes = this.options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
     const maxFindings = this.options.maxFindings ?? DEFAULT_MAX_FINDINGS;
-    const spawnFn = this.options.spawnImpl ?? spawn;
     const rawBaseEnv = this.options.env ?? process.env;
     const strippedEnv = buildWorkerEnv(rawBaseEnv);
 
@@ -577,75 +498,32 @@ export class LocalCheckScout implements Scout {
       throw new Error("Local check scan was aborted before launch.");
     }
 
-    const stdoutBuf = new BoundedOutput(maxOutputBytes);
-    const stderrBuf = new BoundedOutput(maxOutputBytes);
-    let timedOut = false;
-    let aborted = false;
-
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      const child = spawnFn(spec.command, spec.args, {
-        cwd: repoPath,
-        env: strippedEnv,
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        terminateChildProcessTree(child);
-      }, timeoutMs);
-
-      const onAbort = () => {
-        aborted = true;
-        terminateChildProcessTree(child);
-      };
-      ctx.signal?.addEventListener("abort", onAbort, { once: true });
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        ctx.signal?.removeEventListener("abort", onAbort);
-      };
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutBuf.append(chunk);
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderrBuf.append(chunk);
-      });
-
-      child.once("error", (error: Error) => {
-        cleanup();
-        if (getErrorCode(error) === "ENOENT") {
-          reject(
-            new Error(
-              `Local check tool "${spec.command}" was not found in PATH. Install it or specify --check-cmd.`,
-              { cause: error },
-            ),
-          );
-          return;
-        }
-        const safeMsg = redactSensitiveText(error.message, [], rawBaseEnv);
-        reject(new Error(`Failed to run local check "${spec.command}": ${safeMsg}`, { cause: error }));
-      });
-
-      child.once("close", (code: number | null) => {
-        cleanup();
-        resolve(code);
-      });
+    const result = await runSubprocess({
+      command: spec.command,
+      args: spec.args,
+      cwd: repoPath,
+      env: strippedEnv,
+      rawBaseEnv,
+      timeoutMs,
+      maxOutputBytes,
+      signal: ctx.signal,
+      spawnImpl: this.options.spawnImpl,
+      enoentMessage: `Local check tool "${spec.command}" was not found in PATH. Install it or specify --check-cmd.`,
+      spawnErrorPrefix: `Failed to run local check "${spec.command}"`,
     });
 
-    if (aborted) {
+    if (result.aborted) {
       throw new Error(`Local check "${spec.command}" was cancelled by caller signal.`);
     }
-    if (timedOut) {
+    if (result.timedOut) {
       throw new Error(`Local check "${spec.command}" timed out after ${timeoutMs}ms.`);
     }
-    if (exitCode === 0) {
+    if (result.exitCode === 0) {
       return [];
     }
 
-    const combined = [stdoutBuf.toString().trim(), stderrBuf.toString().trim()]
+    const exitCode = result.exitCode;
+    const combined = [result.stdout.trim(), result.stderr.trim()]
       .filter((part) => part.length > 0)
       .join("\n");
     const redactedCombined = redactSensitiveText(combined, [], rawBaseEnv);

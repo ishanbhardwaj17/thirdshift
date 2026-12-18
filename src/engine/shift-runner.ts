@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import type { JsonObject } from "@future-agi/omega-core";
@@ -29,7 +28,7 @@ import {
 } from "../state/work-item.ts";
 import { WorkQueue } from "../state/work-queue.ts";
 import { atomicWriteJson } from "../utils/atomic-fs.ts";
-import { terminateChildProcessTree } from "../utils/process-tree.ts";
+import { runSubprocess } from "../utils/run-command.ts";
 import {
   WORKER_STATUSES,
   buildFixPrompt,
@@ -253,84 +252,39 @@ async function executeVerifyOnce(
   signal?: AbortSignal,
 ): Promise<{ code: number | null; detail: string; timedOut: boolean; aborted: boolean }> {
   const timeoutMs = spec.timeoutMs ?? DEFAULT_VERIFY_TIMEOUT_MS;
-  let timedOut = false;
-  let aborted = false;
-
   if (signal?.aborted) {
     return { code: null, detail: "Verification aborted before launch.", timedOut: false, aborted: true };
   }
 
-  const outcome = await new Promise<{ code: number | null; stdout: string; stderr: string }>(
-    (resolve, reject) => {
-      const verifyEnv = buildWorkerEnv(process.env);
-      delete verifyEnv.NODE_TEST_CONTEXT;
-      const child = spawn(spec.command, spec.args ?? [], {
-        cwd: repoPath,
-        env: verifyEnv,
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
+  const verifyEnv = buildWorkerEnv(process.env);
+  delete verifyEnv.NODE_TEST_CONTEXT;
 
-      const stdoutChunks: Buffer[] = [];
-      const stderrChunks: Buffer[] = [];
-      let stdoutBytes = 0;
-      let stderrBytes = 0;
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        terminateChildProcessTree(child);
-      }, timeoutMs);
-
-      const onAbort = () => {
-        aborted = true;
-        terminateChildProcessTree(child);
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-      };
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        if (stdoutBytes < MAX_VERIFY_OUTPUT_BYTES) {
-          const take = chunk.subarray(0, MAX_VERIFY_OUTPUT_BYTES - stdoutBytes);
-          stdoutChunks.push(take);
-          stdoutBytes += take.byteLength;
-        }
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        if (stderrBytes < MAX_VERIFY_OUTPUT_BYTES) {
-          const take = chunk.subarray(0, MAX_VERIFY_OUTPUT_BYTES - stderrBytes);
-          stderrChunks.push(take);
-          stderrBytes += take.byteLength;
-        }
-      });
-      child.once("error", (err: Error) => {
-        cleanup();
-        reject(err);
-      });
-      child.once("close", (code: number | null) => {
-        cleanup();
-        resolve({
-          code,
-          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-          stderr: Buffer.concat(stderrChunks).toString("utf8"),
-        });
-      });
-    },
-  );
+  const outcome = await runSubprocess({
+    command: spec.command,
+    args: spec.args ?? [],
+    cwd: repoPath,
+    env: verifyEnv,
+    rawBaseEnv: process.env,
+    timeoutMs,
+    maxOutputBytes: MAX_VERIFY_OUTPUT_BYTES,
+    markTruncated: false,
+    signal,
+  });
 
   const detail = redactSensitiveText(
-    (outcome.stderr.trim() || outcome.stdout.trim() || `exit code ${String(outcome.code)}`).slice(
+    (outcome.stderr.trim() || outcome.stdout.trim() || `exit code ${String(outcome.exitCode)}`).slice(
       0,
       400,
     ),
     [],
     process.env,
   );
-  return { code: outcome.code, detail, timedOut, aborted };
+  return {
+    code: outcome.exitCode,
+    detail,
+    timedOut: outcome.timedOut,
+    aborted: outcome.aborted,
+  };
 }
 
 async function verifyDocsDriftResolved(

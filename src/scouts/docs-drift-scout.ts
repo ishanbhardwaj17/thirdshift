@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { access, readdir, readFile, stat } from "node:fs/promises";
+import type { spawn } from "node:child_process";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { buildWorkerEnv } from "../engine/shift-runner.ts";
 import {
@@ -9,9 +9,15 @@ import {
   type NewWorkItemInput,
   type WorkItemSeverity,
 } from "../state/work-item.ts";
-import { terminateChildProcessTree } from "../utils/process-tree.ts";
+import { runSubprocess } from "../utils/run-command.ts";
 import { redactSensitiveText } from "../workers/tirion-worker.ts";
 import type { Scout, ScoutContext } from "./scout.ts";
+import {
+  isAsciiDigit,
+  isAsciiLower,
+  pathExists,
+  toPosixRelative,
+} from "./scout-utils.ts";
 
 export const DOCS_DRIFT_RULES = {
   brokenLink: "docs-broken-link",
@@ -101,31 +107,12 @@ const CLI_FENCE_LANGS = new Set<string>([
   "bat",
 ]);
 
-function isAsciiLower(code: number): boolean {
-  return code >= 97 && code <= 122;
-}
-
-function isAsciiDigit(code: number): boolean {
-  return code >= 48 && code <= 57;
-}
-
 function isFlagBodyChar(code: number): boolean {
   return isAsciiLower(code) || isAsciiDigit(code) || code === 45;
 }
 
 function isWhitespaceChar(ch: string): boolean {
   return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
-}
-
-function toPosixRelative(filePath: string): string {
-  let normalized = filePath.replace(/\\/g, "/");
-  while (normalized.startsWith("./")) {
-    normalized = normalized.slice(2);
-  }
-  while (normalized.endsWith("/") && normalized.length > 1) {
-    normalized = normalized.slice(0, -1);
-  }
-  return normalized;
 }
 
 function splitLines(text: string): string[] {
@@ -1044,15 +1031,6 @@ export function buildDocsDriftFingerprint(finding: DocsDriftFinding): string {
   return `docs:${finding.ruleId}:${cleanFile}:${finding.line}:${cleanTarget}`;
 }
 
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function collectRepoPaths(
   repoPath: string,
 ): Promise<{ existingFiles: Set<string>; allMarkdownDocs: string[] }> {
@@ -1177,42 +1155,6 @@ async function loadPackageNpmScripts(repoPath: string): Promise<Set<string> | un
   return undefined;
 }
 
-class BoundedOutput {
-  private readonly maxBytes: number;
-  private chunks: Buffer[] = [];
-  private byteLength = 0;
-
-  constructor(maxBytes: number) {
-    this.maxBytes = Math.max(128, maxBytes);
-  }
-
-  append(chunk: Buffer): void {
-    const remaining = this.maxBytes - this.byteLength;
-    if (remaining <= 0) {
-      return;
-    }
-    if (chunk.byteLength <= remaining) {
-      this.chunks.push(chunk);
-      this.byteLength += chunk.byteLength;
-      return;
-    }
-    this.chunks.push(chunk.subarray(0, remaining));
-    this.byteLength += remaining;
-  }
-
-  toString(): string {
-    return Buffer.concat(this.chunks).toString("utf8");
-  }
-}
-
-function getErrorCode(error: unknown): string | undefined {
-  if (typeof error === "object" && error !== null && "code" in error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === "string" ? code : undefined;
-  }
-  return undefined;
-}
-
 export class DocsDriftScout implements Scout {
   readonly name = "docs";
   readonly source = WORK_ITEM_SOURCES.docs;
@@ -1235,7 +1177,6 @@ export class DocsDriftScout implements Scout {
     const args = [...(this.options.helpArgs ?? [])];
     const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxOutputBytes = this.options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-    const spawnFn = this.options.spawnImpl ?? spawn;
     const strippedEnv = buildWorkerEnv(rawBaseEnv);
     delete strippedEnv.NODE_TEST_CONTEXT;
 
@@ -1243,72 +1184,32 @@ export class DocsDriftScout implements Scout {
       throw new Error("Docs drift CLI help capture was aborted before launch.");
     }
 
-    const stdoutBuf = new BoundedOutput(maxOutputBytes);
-    const stderrBuf = new BoundedOutput(maxOutputBytes);
-    let timedOut = false;
-    let aborted = false;
-
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      const child = spawnFn(command, args, {
-        cwd: repoPath,
-        env: strippedEnv,
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        terminateChildProcessTree(child);
-      }, timeoutMs);
-
-      const onAbort = () => {
-        aborted = true;
-        terminateChildProcessTree(child);
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-      };
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutBuf.append(chunk);
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderrBuf.append(chunk);
-      });
-
-      child.once("error", (error: Error) => {
-        cleanup();
-        if (getErrorCode(error) === "ENOENT") {
-          reject(
-            new Error(`Docs help command "${command}" was not found in PATH.`, { cause: error }),
-          );
-          return;
-        }
-        const safeMsg = redactSensitiveText(error.message, [], rawBaseEnv);
-        reject(new Error(`Failed to execute docs help command "${command}": ${safeMsg}`, { cause: error }));
-      });
-
-      child.once("close", (code: number | null) => {
-        cleanup();
-        resolve(code);
-      });
+    const result = await runSubprocess({
+      command,
+      args,
+      cwd: repoPath,
+      env: strippedEnv,
+      rawBaseEnv,
+      timeoutMs,
+      maxOutputBytes,
+      markTruncated: false,
+      signal,
+      spawnImpl: this.options.spawnImpl,
+      enoentMessage: `Docs help command "${command}" was not found in PATH.`,
+      spawnErrorPrefix: `Failed to execute docs help command "${command}"`,
     });
 
-    if (aborted) {
+    if (result.aborted) {
       throw new Error(`Docs help command "${command}" was cancelled by caller signal.`);
     }
-    if (timedOut) {
+    if (result.timedOut) {
       throw new Error(`Docs help command "${command}" timed out after ${timeoutMs}ms.`);
     }
 
-    const combined = `${stdoutBuf.toString()}\n${stderrBuf.toString()}`;
+    const combined = `${result.stdout}\n${result.stderr}`;
     const safeCombined = redactSensitiveText(combined, [], rawBaseEnv);
-    if (exitCode !== 0 && safeCombined.trim().length === 0) {
-      throw new Error(`Docs help command "${command}" exited with code ${String(exitCode)}.`);
+    if (result.exitCode !== 0 && safeCombined.trim().length === 0) {
+      throw new Error(`Docs help command "${command}" exited with code ${String(result.exitCode)}.`);
     }
 
     return extractFlagsFromHelpOutput(safeCombined);

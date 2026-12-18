@@ -1,5 +1,4 @@
-import { spawn } from "node:child_process";
-import { access, stat } from "node:fs/promises";
+import type { spawn } from "node:child_process";
 import path from "node:path";
 import { buildWorkerEnv } from "../engine/shift-runner.ts";
 import {
@@ -8,9 +7,16 @@ import {
   WORK_ITEM_TYPES,
   type NewWorkItemInput,
 } from "../state/work-item.ts";
-import { terminateChildProcessTree } from "../utils/process-tree.ts";
+import { runSubprocess } from "../utils/run-command.ts";
 import { redactSensitiveText } from "../workers/tirion-worker.ts";
 import type { Scout, ScoutContext } from "./scout.ts";
+import {
+  isAsciiDigit,
+  isDirectoryPath,
+  normalizeRelativeFilePath,
+  pathExists,
+  stripSurroundingQuotes,
+} from "./scout-utils.ts";
 
 export const FLAKY_PRESETS = {
   auto: "auto",
@@ -74,51 +80,6 @@ const MIN_RUNS = 2;
 const MAX_RUNS = 50;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_048_576;
-
-function isAsciiDigit(charCode: number): boolean {
-  return charCode >= 48 && charCode <= 57;
-}
-
-function isAsciiLetter(charCode: number): boolean {
-  return (charCode >= 65 && charCode <= 90) || (charCode >= 97 && charCode <= 122);
-}
-
-function stripSurroundingQuotes(value: string): string {
-  const trimmed = value.trim();
-  if (trimmed.length >= 2) {
-    const first = trimmed[0];
-    const last = trimmed[trimmed.length - 1];
-    if ((first === "'" && last === "'") || (first === '"' && last === '"')) {
-      return trimmed.slice(1, -1);
-    }
-  }
-  return trimmed;
-}
-
-function normalizeRelativeFilePath(rawFilePath: string, repoPath: string): string {
-  const cleaned = stripSurroundingQuotes(rawFilePath).replace(/\\\\/g, "\\");
-  const resolvedRepo = path.resolve(repoPath);
-
-  let normalized = cleaned;
-  const hasWindowsDrive =
-    cleaned.length >= 3 &&
-    isAsciiLetter(cleaned.charCodeAt(0)) &&
-    cleaned[1] === ":" &&
-    (cleaned[2] === "\\" || cleaned[2] === "/");
-
-  if (path.isAbsolute(cleaned) || hasWindowsDrive) {
-    const rel = path.relative(resolvedRepo, path.resolve(cleaned));
-    if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
-      normalized = rel;
-    }
-  }
-
-  let posixPath = normalized.replace(/\\/g, "/");
-  if (posixPath.startsWith("./")) {
-    posixPath = posixPath.slice(2);
-  }
-  return posixPath;
-}
 
 function stripLocationLineCol(rawLocation: string): string {
   const cleaned = stripSurroundingQuotes(rawLocation);
@@ -475,30 +436,13 @@ export function parsePytestVerboseOutcomes(output: string, repoPath: string): Te
   return outcomes;
 }
 
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function isDir(targetPath: string): Promise<boolean> {
-  try {
-    return (await stat(targetPath)).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
 export async function detectFlakyPreset(repoPath: string): Promise<DetectedFlakyPreset | null> {
   const resolved = path.resolve(repoPath);
 
   const hasPytest =
     (await pathExists(path.join(resolved, "pytest.ini"))) ||
     (await pathExists(path.join(resolved, "pyproject.toml"))) ||
-    (await isDir(path.join(resolved, "tests")));
+    (await isDirectoryPath(path.join(resolved, "tests")));
 
   if (hasPytest) {
     return {
@@ -510,7 +454,7 @@ export async function detectFlakyPreset(repoPath: string): Promise<DetectedFlaky
 
   const hasNodeTests =
     (await pathExists(path.join(resolved, "package.json"))) ||
-    (await isDir(path.join(resolved, "test")));
+    (await isDirectoryPath(path.join(resolved, "test")));
 
   if (hasNodeTests) {
     return {
@@ -610,47 +554,6 @@ export function buildFlakyFingerprint(finding: FlakyTestFinding): string {
   return `flaky:${finding.preset}:${cleanFile}:${finding.testId}`;
 }
 
-class BoundedOutput {
-  private readonly maxBytes: number;
-  private chunks: Buffer[] = [];
-  private byteLength = 0;
-  private truncated = false;
-
-  constructor(maxBytes: number) {
-    this.maxBytes = Math.max(128, maxBytes);
-  }
-
-  append(chunk: Buffer): void {
-    if (this.truncated) {
-      return;
-    }
-    const remaining = this.maxBytes - this.byteLength;
-    if (chunk.byteLength <= remaining) {
-      this.chunks.push(chunk);
-      this.byteLength += chunk.byteLength;
-      return;
-    }
-    if (remaining > 0) {
-      this.chunks.push(chunk.subarray(0, remaining));
-      this.byteLength += remaining;
-    }
-    this.truncated = true;
-  }
-
-  toString(): string {
-    const text = Buffer.concat(this.chunks).toString("utf8");
-    return this.truncated ? `${text}\n[output truncated]` : text;
-  }
-}
-
-function getErrorCode(error: unknown): string | undefined {
-  if (typeof error === "object" && error !== null && "code" in error) {
-    const code = (error as { code?: unknown }).code;
-    return typeof code === "string" ? code : undefined;
-  }
-  return undefined;
-}
-
 export class FlakyTestScout implements Scout {
   readonly name = "flaky";
   readonly source = WORK_ITEM_SOURCES.flaky;
@@ -722,7 +625,6 @@ export class FlakyTestScout implements Scout {
   ): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
     const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const maxOutputBytes = this.options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-    const spawnFn = this.options.spawnImpl ?? spawn;
     const strippedEnv = buildWorkerEnv(rawBaseEnv);
     delete strippedEnv.NODE_TEST_CONTEXT;
 
@@ -730,75 +632,31 @@ export class FlakyTestScout implements Scout {
       throw new Error("Flaky test discovery was aborted before run started.");
     }
 
-    const stdoutBuf = new BoundedOutput(maxOutputBytes);
-    const stderrBuf = new BoundedOutput(maxOutputBytes);
-    let timedOut = false;
-    let aborted = false;
-
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      const child = spawnFn(command, args, {
-        cwd: repoPath,
-        env: strippedEnv,
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      });
-
-      const timer = setTimeout(() => {
-        timedOut = true;
-        terminateChildProcessTree(child);
-      }, timeoutMs);
-
-      const onAbort = () => {
-        aborted = true;
-        terminateChildProcessTree(child);
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-      };
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdoutBuf.append(chunk);
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderrBuf.append(chunk);
-      });
-
-      child.once("error", (error: Error) => {
-        cleanup();
-        if (getErrorCode(error) === "ENOENT") {
-          reject(
-            new Error(
-              `Test command "${command}" was not found in PATH. Install it or pass --flaky-cmd.`,
-              { cause: error },
-            ),
-          );
-          return;
-        }
-        const safeMsg = redactSensitiveText(error.message, [], rawBaseEnv);
-        reject(new Error(`Failed to execute test command "${command}": ${safeMsg}`, { cause: error }));
-      });
-
-      child.once("close", (code: number | null) => {
-        cleanup();
-        resolve(code);
-      });
+    const result = await runSubprocess({
+      command,
+      args,
+      cwd: repoPath,
+      env: strippedEnv,
+      rawBaseEnv,
+      timeoutMs,
+      maxOutputBytes,
+      signal,
+      spawnImpl: this.options.spawnImpl,
+      enoentMessage: `Test command "${command}" was not found in PATH. Install it or pass --flaky-cmd.`,
+      spawnErrorPrefix: `Failed to execute test command "${command}"`,
     });
 
-    if (aborted) {
+    if (result.aborted) {
       throw new Error(`Flaky test run for "${command}" was cancelled by caller signal.`);
     }
-    if (timedOut) {
+    if (result.timedOut) {
       throw new Error(`Flaky test run for "${command}" timed out after ${timeoutMs}ms.`);
     }
 
     return {
-      exitCode,
-      stdout: stdoutBuf.toString(),
-      stderr: stderrBuf.toString(),
+      exitCode: result.exitCode,
+      stdout: result.stdout,
+      stderr: result.stderr,
     };
   }
 
