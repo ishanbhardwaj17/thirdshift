@@ -6,6 +6,13 @@ import { GitHubPrAdapter } from "../adapters/github-pr.ts";
 import { SonarApiError, SonarClient } from "../adapters/sonar-client.ts";
 import { ConfigError, loadConfig, type ConfigOverrides } from "../config/load-config.ts";
 import { CheckpointError, CheckpointSaver } from "../engine/checkpoint-saver.ts";
+import { LockError } from "../engine/process-lock.ts";
+import {
+  SHIFT_STOP_REASONS,
+  parseDurationMs,
+  runShift,
+  type ShiftDaemonOptions,
+} from "../engine/shift-daemon.ts";
 import {
   SHIFT_RUN_STATUSES,
   runOneShiftItem,
@@ -40,26 +47,33 @@ Commands:
   scan              Scan SonarQube Cloud for open issues and quality gate status (read-only by default)
   status            Inspect queue stats, ledger stats, saved checkpoints, and in-progress items
   run-one           Claim and execute one queued maintenance item end-to-end
+  shift             Run the autonomous multi-item overnight shift daemon with PID locking & budgets
 
 Options:
-  --dry-run                 Allow missing API credentials during validation
-  --thread-id <id>          Thread ID for dry-run (default: demo-<timestamp>)
-  --repo <path>             Target repository path for run-one
-  --project-key <key>       SonarQube project key (defaults to TARGET_SONAR_PROJECT_KEY)
-  --base <branch>           Base branch override for run-one
-  --branch <name>           Optional branch name for scan
-  --enqueue                 Persist discovered scan issues into the local work queue
-  --worker-timeout-ms <ms>  Worker timeout in milliseconds for run-one
-  --effort <level>          Tirion reasoning effort override for run-one
-  --model <name>            Tirion base model override for run-one
-  --no-push                 Commit locally on the work branch without pushing or creating a PR
-  --no-pr                   Push branch without creating a pull request
-  --require-quality-gate    Fail verification if SonarQube Quality Gate status is ERROR
-  --resume <thread-id>      Resume an interrupted run-one checkpoint
-  --state-dir <dir>         Override state directory path
-  --runs-dir <dir>          Override runs directory path
-  -v, --version             Print CLI version
-  -h, --help                Show this help message
+  --dry-run                         Allow missing API credentials during validation
+  --thread-id <id>                  Thread ID for dry-run (default: demo-<timestamp>)
+  --repo <path>                     Target repository path for run-one / shift
+  --project-key <key>               SonarQube project key (defaults to TARGET_SONAR_PROJECT_KEY)
+  --base <branch>                   Base branch override for run-one / shift
+  --branch <name>                   Optional branch name for scan
+  --enqueue                         Persist discovered scan issues into the local work queue
+  --scan                            Run initial Sonar discovery scan before starting a shift
+  --duration <dur>                  Shift time budget (e.g., 90s, 30m, 2h, 1h30m, 8h)
+  --max-items <n>                   Maximum work items to process during a shift
+  --max-cost-usd <usd>              Maximum cumulative worker spend in USD during a shift
+  --max-consecutive-failures <n>    Circuit breaker for consecutive item failures (default: 3)
+  --worker-timeout-ms <ms>          Worker timeout in milliseconds for run-one / shift
+  --provider-profile <profile>      Tirion Build provider profile override
+  --effort <level>                  Tirion reasoning effort override for run-one / shift
+  --model <name>                    Tirion base model override for run-one / shift
+  --no-push                         Commit locally on the work branch without pushing or creating a PR
+  --no-pr                           Push branch without creating a pull request
+  --require-quality-gate            Fail verification if SonarQube Quality Gate status is ERROR
+  --resume <thread-id>              Resume an interrupted run-one checkpoint
+  --state-dir <dir>                 Override state directory path
+  --runs-dir <dir>                  Override runs directory path
+  -v, --version                     Print CLI version
+  -h, --help                        Show this help message
 `;
 
 function isNodeVersionSupported(versionString: string): boolean {
@@ -433,6 +447,23 @@ function parseOptionalPositiveIntFlag(argv: string[], flag: string): number | un
   return parsed;
 }
 
+function parseOptionalPositiveNumberFlag(argv: string[], flag: string): number | undefined {
+  const raw = getFlagValue(argv, flag);
+  if (raw === undefined) {
+    return undefined;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new ConfigError(`Invalid positive number for ${flag}: "${raw}".`, flag);
+  }
+  return parsed;
+}
+
+function formatHeartbeatElapsed(elapsedMs: number): string {
+  const seconds = Math.floor(elapsedMs / 1000);
+  return `${seconds}s`;
+}
+
 async function runOneCommand(argv: string[]): Promise<number> {
   const overrides: ConfigOverrides = { dryRun: true };
   const repoFlag = getFlagValue(argv, "--repo");
@@ -440,6 +471,7 @@ async function runOneCommand(argv: string[]): Promise<number> {
   const runsDirFlag = getFlagValue(argv, "--runs-dir");
   const projectKeyFlag = getFlagValue(argv, "--project-key");
   const baseFlag = getFlagValue(argv, "--base");
+  const providerProfileFlag = getFlagValue(argv, "--provider-profile");
   const effortFlag = getFlagValue(argv, "--effort");
   const modelFlag = getFlagValue(argv, "--model");
   const resumeFlag = getFlagValue(argv, "--resume");
@@ -492,6 +524,8 @@ async function runOneCommand(argv: string[]): Promise<number> {
     projectKey: projectKey.length > 0 ? projectKey : undefined,
     baseBranch: baseFlag,
     workerTimeoutMs: workerTimeoutMs ?? config.tirionTimeoutSeconds * 1000,
+    providerProfile: providerProfileFlag,
+    inProcess: true,
     effort: effortFlag,
     model: modelFlag,
     noPush,
@@ -499,6 +533,9 @@ async function runOneCommand(argv: string[]): Promise<number> {
     requireQualityGate,
     resumeThreadId: resumeFlag,
     sonarClient,
+    onHeartbeat: (elapsedMs) => {
+      console.log(`  [HEARTBEAT] worker still running (${formatHeartbeatElapsed(elapsedMs)} elapsed)...`);
+    },
     onStepCompleted: (stepId) => {
       console.log(`  [STEP] completed: ${stepId}`);
     },
@@ -551,6 +588,177 @@ async function runOneCommand(argv: string[]): Promise<number> {
   }
 }
 
+async function runShiftCommand(argv: string[]): Promise<number> {
+  const overrides: ConfigOverrides = { dryRun: true };
+  const repoFlag = getFlagValue(argv, "--repo");
+  const stateDirFlag = getFlagValue(argv, "--state-dir");
+  const runsDirFlag = getFlagValue(argv, "--runs-dir");
+  const projectKeyFlag = getFlagValue(argv, "--project-key");
+  const baseFlag = getFlagValue(argv, "--base");
+  const durationFlag = getFlagValue(argv, "--duration");
+  const providerProfileFlag = getFlagValue(argv, "--provider-profile");
+  const effortFlag = getFlagValue(argv, "--effort");
+  const modelFlag = getFlagValue(argv, "--model");
+  const scanBeforeShift = argv.includes("--scan");
+  const noPush = argv.includes("--no-push");
+  const noPr = argv.includes("--no-pr");
+  const requireQualityGate = argv.includes("--require-quality-gate");
+
+  if (repoFlag !== undefined) {
+    overrides.targetRepoPath = repoFlag;
+  }
+  if (stateDirFlag !== undefined) {
+    overrides.stateDir = stateDirFlag;
+  }
+  if (runsDirFlag !== undefined) {
+    overrides.runsDir = runsDirFlag;
+  }
+
+  let config;
+  let durationMs: number | undefined;
+  let maxItems: number | undefined;
+  let maxCostUsd: number | undefined;
+  let maxConsecutiveFailures: number | undefined;
+  let workerTimeoutMs: number | undefined;
+
+  try {
+    config = await loadConfig({ cliOverrides: overrides });
+    if (durationFlag !== undefined) {
+      durationMs = parseDurationMs(durationFlag);
+    }
+    maxItems = parseOptionalPositiveIntFlag(argv, "--max-items");
+    maxCostUsd = parseOptionalPositiveNumberFlag(argv, "--max-cost-usd");
+    maxConsecutiveFailures = parseOptionalPositiveIntFlag(argv, "--max-consecutive-failures");
+    workerTimeoutMs = parseOptionalPositiveIntFlag(argv, "--worker-timeout-ms");
+  } catch (error: unknown) {
+    if (error instanceof ConfigError) {
+      console.error(`Configuration error (${error.field}): ${error.message}`);
+      return 1;
+    }
+    if (error instanceof Error) {
+      console.error(`Invalid shift option: ${error.message}`);
+      return 1;
+    }
+    throw error;
+  }
+
+  if (!noPush && !noPr) {
+    const prAuth = await new GitHubPrAdapter({ repoPath: config.targetRepoPath }).checkAuth();
+    if (!prAuth.authenticated) {
+      console.error(`GitHub CLI is not authenticated: ${prAuth.message}`);
+      console.error("Run 'gh auth login' or pass --no-push / --no-pr.");
+      return 1;
+    }
+  }
+
+  const projectKey = (projectKeyFlag ?? config.targetSonarProjectKey).trim();
+  const sonarClient =
+    config.sonarToken !== null && projectKey.length > 0
+      ? new SonarClient({ token: config.sonarToken })
+      : undefined;
+
+  if (scanBeforeShift && sonarClient === undefined) {
+    console.error(
+      "Cannot run --scan without SONAR_TOKEN and a project key (--project-key or TARGET_SONAR_PROJECT_KEY).",
+    );
+    return 1;
+  }
+
+  const scout =
+    scanBeforeShift && sonarClient !== undefined
+      ? new SonarScout(sonarClient, { projectKey })
+      : undefined;
+
+  const controller = new AbortController();
+  let signalCount = 0;
+  const handleShutdownSignal = (sigName: NodeJS.Signals) => {
+    signalCount += 1;
+    if (signalCount === 1) {
+      console.error(
+        `\nReceived ${sigName} — finishing active step cleanup and releasing lock (send again to force exit)...`,
+      );
+      controller.abort();
+      return;
+    }
+    console.error(`\nReceived second ${sigName} — forcing immediate exit.`);
+    process.exit(130);
+  };
+
+  process.on("SIGINT", handleShutdownSignal);
+  process.on("SIGTERM", handleShutdownSignal);
+
+  const daemonOptions: ShiftDaemonOptions = {
+    repoPath: config.targetRepoPath,
+    stateDir: config.stateDir,
+    runsDir: config.runsDir,
+    projectKey: projectKey.length > 0 ? projectKey : undefined,
+    baseBranch: baseFlag,
+    durationMs: durationMs ?? config.shiftDurationMinutes * 60_000,
+    maxItems,
+    maxCostUsd: maxCostUsd ?? config.maxRunUsd,
+    maxConsecutiveFailures,
+    scanBeforeShift,
+    noPush,
+    noPr,
+    requireQualityGate,
+    workerTimeoutMs: workerTimeoutMs ?? config.tirionTimeoutSeconds * 1000,
+    providerProfile: providerProfileFlag,
+    inProcess: true,
+    model: modelFlag,
+    effort: effortFlag,
+    signal: controller.signal,
+    sonarClient,
+    scout,
+    onProgress: (message) => {
+      console.log(`  [SHIFT] ${message}`);
+    },
+    onHeartbeat: (elapsedMs) => {
+      console.log(`  [HEARTBEAT] worker still running (${formatHeartbeatElapsed(elapsedMs)} elapsed)...`);
+    },
+  };
+
+  console.log(`ThirdShift Overnight Shift (repo: ${config.targetRepoPath})`);
+
+  try {
+    const summary = await runShift(daemonOptions);
+    console.log("Shift Summary:");
+    console.log(`  Shift ID:       ${summary.shiftId}`);
+    console.log(`  Stop Reason:    ${summary.stopReason}`);
+    console.log(`  Mode:           ${summary.mode} (base: ${summary.baseBranch})`);
+    console.log(`  Duration:       ${summary.durationMs}ms`);
+    console.log(
+      `  Items:          attempted=${summary.itemsAttempted}, succeeded=${summary.succeeded}, skipped=${summary.skipped}, failed=${summary.failed}, resumed=${summary.resumed}`,
+    );
+    console.log(
+      `  Spend:          $${summary.totalCostUsd.toFixed(4)} (unknown-cost items: ${summary.unknownCostItems})`,
+    );
+    if (summary.scanStats !== undefined) {
+      console.log(
+        `  Discovery Scan: discovered=${summary.scanStats.discovered}, added=${summary.scanStats.added}, deduplicated=${summary.scanStats.deduplicated}`,
+      );
+    }
+    if (summary.summaryPath !== undefined) {
+      console.log(`  Summary JSON:   ${summary.summaryPath}`);
+    }
+
+    const fatalReasons = new Set<string>([
+      SHIFT_STOP_REASONS.missing_repo,
+      SHIFT_STOP_REASONS.dirty_worktree,
+      SHIFT_STOP_REASONS.error,
+    ]);
+    return fatalReasons.has(summary.stopReason) ? 1 : 0;
+  } catch (error: unknown) {
+    if (error instanceof LockError) {
+      console.error(`Shift lock error (${error.code}): ${error.message}`);
+      return 1;
+    }
+    throw error;
+  } finally {
+    process.off("SIGINT", handleShutdownSignal);
+    process.off("SIGTERM", handleShutdownSignal);
+  }
+}
+
 async function main(argv: string[]): Promise<number> {
   if (argv.includes("--version") || argv.includes("-v")) {
     console.log(CLI_VERSION);
@@ -581,6 +789,9 @@ async function main(argv: string[]): Promise<number> {
   }
   if (command === "run-one") {
     return runOneCommand(argv);
+  }
+  if (command === "shift") {
+    return runShiftCommand(argv);
   }
 
   console.error(`Unknown command: ${command}`);

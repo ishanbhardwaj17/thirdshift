@@ -5,6 +5,7 @@ export const WORKER_STATUSES = {
   failed: "failed",
   timed_out: "timed_out",
   permission_denied: "permission_denied",
+  quota_exceeded: "quota_exceeded",
   cancelled: "cancelled",
 } as const;
 

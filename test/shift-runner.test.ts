@@ -403,7 +403,7 @@ describe("shift-runner end-to-end offline tests", () => {
     assert.equal(queue.getById("sensitive-1")?.status, WORK_ITEM_STATUSES.failed);
   });
 
-  it("refuses to start on main when worktree has uncommitted changes (DIRTY_WORKTREE)", async (t) => {
+  it("refuses to start on main when worktree has uncommitted changes (DIRTY_WORKTREE) without burning a queue attempt", async (t) => {
     const fx = await createTempFixtureEnv();
     t.after(async () => {
       await rm(fx.root, { recursive: true, force: true });
@@ -432,7 +432,66 @@ describe("shift-runner end-to-end offline tests", () => {
     assert.equal(result.status, SHIFT_RUN_STATUSES.failed);
     assert.equal(result.errorCode, GIT_ERROR_CODES.DIRTY_WORKTREE);
     assert.equal(workerInvoked, false);
-    assert.equal(queue.getById("dirty-1")?.status, WORK_ITEM_STATUSES.failed);
+    assert.equal(queue.getById("dirty-1")?.status, WORK_ITEM_STATUSES.pending);
+    assert.equal(queue.getById("dirty-1")?.attempts, 0);
+  });
+
+  it("fails cleanly with missing_repo when repoPath does not exist", async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "thirdshift-missing-repo-"));
+    t.after(async () => {
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const missingPath = path.join(root, "does-not-exist");
+    const result = await runOneShiftItem({
+      repoPath: missingPath,
+      stateDir: path.join(root, "state"),
+      runsDir: path.join(root, "runs"),
+      noPush: true,
+    });
+
+    assert.equal(result.status, SHIFT_RUN_STATUSES.failed);
+    assert.equal(result.errorCode, "missing_repo");
+    assert.match(result.error ?? "", /does not exist/i);
+  });
+
+  it("fires onHeartbeat during slow worker execution and cleans up afterward", async (t) => {
+    const fx = await createTempFixtureEnv();
+    t.after(async () => {
+      await rm(fx.root, { recursive: true, force: true });
+    });
+
+    const queue = new WorkQueue(fx.stateDir);
+    await queue.load();
+    await queue.enqueue(makeQueueInput({ id: "hb-item-1", fingerprint: "fp-hb-1" }));
+
+    const heartbeats: number[] = [];
+    const worker = createFakeWorker(async (task) => {
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      await writeFile(path.join(task.repoPath, "app.ts"), "export const value = 77;\n", "utf8");
+      return {};
+    });
+
+    const result = await runOneShiftItem({
+      repoPath: fx.repoDir,
+      stateDir: fx.stateDir,
+      runsDir: fx.runsDir,
+      noPush: true,
+      workQueue: queue,
+      worker,
+      heartbeatIntervalMs: 25,
+      onHeartbeat: (elapsedMs) => {
+        heartbeats.push(elapsedMs);
+      },
+    });
+
+    assert.equal(result.status, SHIFT_RUN_STATUSES.done);
+    const countAfterFinish = heartbeats.length;
+    assert.ok(countAfterFinish >= 2, `Expected >=2 heartbeats, got ${countAfterFinish}`);
+
+    // Verify timer was cleared in finally (no further heartbeats fire)
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.equal(heartbeats.length, countAfterFinish);
   });
 
   it("returns { status: 'empty' } cleanly when queue has no pending items", async (t) => {

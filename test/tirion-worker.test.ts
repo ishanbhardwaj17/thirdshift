@@ -84,6 +84,7 @@ describe("buildTirionArgs & parseTirionResult", () => {
     const spec = buildTirionArgs(task, {
       access: TIRION_ACCESS_LEVELS.workspace,
       permissionMode: TIRION_PERMISSION_MODES.failOnAsk,
+      providerProfile: "groq-fast",
       model: "claude-sonnet-4",
       effort: "high",
     });
@@ -100,14 +101,20 @@ describe("buildTirionArgs & parseTirionResult", () => {
       "fail-on-ask",
       "--timeout",
       "46",
+      "--in-process",
       "--access",
       "workspace",
+      "--build-provider-profile",
+      "groq-fast",
       "--build-base-model",
       "claude-sonnet-4",
       "--reasoning-effort",
       "high",
     ]);
     assert.equal(spec.stdin, multilinePrompt);
+
+    const outOfProc = buildTirionArgs(task, { inProcess: false });
+    assert.equal(outOfProc.args.includes("--in-process"), false);
   });
 
   it("parses clean result-json, noisy stdout wrapping JSON, non-JSON crashes, permission_denied, and redacts secrets", () => {
@@ -150,6 +157,25 @@ describe("buildTirionArgs & parseTirionResult", () => {
     const sigintCancel = parseTirionResult("", "Interrupted", 130);
     assert.equal(sigintCancel.ok, false);
     assert.equal(sigintCancel.status, WORKER_STATUSES.cancelled);
+
+    const quotaResourceExhausted = parseTirionResult(
+      "",
+      "Provider returned 429 RESOURCE_EXHAUSTED: You exceeded your current quota.",
+      1,
+    );
+    assert.equal(quotaResourceExhausted.ok, false);
+    assert.equal(quotaResourceExhausted.status, WORKER_STATUSES.quota_exceeded);
+
+    const quotaRefusedBeforeTokens = parseTirionResult(
+      JSON.stringify({
+        refused_before_tokens: true,
+        error: "Daily quota limit reached for provider.",
+      }),
+      "",
+      1,
+    );
+    assert.equal(quotaRefusedBeforeTokens.ok, false);
+    assert.equal(quotaRefusedBeforeTokens.status, WORKER_STATUSES.quota_exceeded);
 
     const crashed = parseTirionResult(
       "panic: unexpected EOF",

@@ -32,6 +32,8 @@ export interface TirionWorkerOptions {
   command?: string;
   access?: TirionAccessLevel;
   permissionMode?: TirionPermissionMode;
+  providerProfile?: string;
+  inProcess?: boolean;
   effort?: string;
   model?: string;
   env?: NodeJS.ProcessEnv;
@@ -64,6 +66,8 @@ const BUILTIN_SECRET_PATTERNS: readonly RegExp[] = [
 ];
 const PERMISSION_DENIED_PATTERN =
   /fail-on-ask|permission[_ ]denied|approval required|denied approval|needs approval/i;
+const QUOTA_EXCEEDED_PATTERN =
+  /resource_exhausted|quota[_ ]exceeded|exceeded your current quota|insufficient_quota|daily[_ -]?quota|rate[_ -]?limit.*quota|quota.*rate[_ -]?limit|billing hard limit/i;
 
 function collectSecretValues(env?: NodeJS.ProcessEnv): string[] {
   if (env === undefined) {
@@ -131,8 +135,14 @@ export function buildTirionArgs(
     String(timeoutSeconds),
   ];
 
+  if (options.inProcess !== false) {
+    args.push("--in-process");
+  }
   if (options.access !== undefined) {
     args.push("--access", options.access);
+  }
+  if (options.providerProfile !== undefined && options.providerProfile.trim().length > 0) {
+    args.push("--build-provider-profile", options.providerProfile.trim());
   }
   if (options.model !== undefined && options.model.trim().length > 0) {
     args.push("--build-base-model", options.model.trim());
@@ -235,6 +245,18 @@ function classifyFailureStatus(
       ? readOptionalString(payload, ["exit_classification", "outcome", "status", "error_code"])
       : undefined;
 
+  const refusedBeforeTokens = payload !== null && payload.refused_before_tokens === true;
+  const isQuotaError =
+    QUOTA_EXCEEDED_PATTERN.test(combinedDiagnostic) ||
+    (classification !== undefined && QUOTA_EXCEEDED_PATTERN.test(classification)) ||
+    (refusedBeforeTokens &&
+      (/quota|rate[_ -]?limit|exhausted|credit|budget/i.test(combinedDiagnostic) ||
+        combinedDiagnostic.length === 0));
+
+  if (isQuotaError) {
+    return WORKER_STATUSES.quota_exceeded;
+  }
+
   if (
     PERMISSION_DENIED_PATTERN.test(combinedDiagnostic) ||
     (classification !== undefined && PERMISSION_DENIED_PATTERN.test(classification))
@@ -276,6 +298,7 @@ export function parseTirionResult(
   const explicitFailure =
     payload !== null &&
     (payload.ok === false ||
+      payload.refused_before_tokens === true ||
       payload.status === "failed" ||
       payload.status === "error" ||
       payload.outcome === "failed");

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { stat } from "node:fs/promises";
 import path from "node:path";
 import type { JsonObject } from "@future-agi/omega-core";
 import {
@@ -59,6 +60,7 @@ const STRIPPED_WORKER_ENV_KEYS = new Set([
 
 const DEFAULT_WORKER_TIMEOUT_MS = 300_000;
 const DEFAULT_VERIFY_TIMEOUT_MS = 120_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 
 export const SHIFT_RUN_STATUSES = {
   empty: "empty",
@@ -90,6 +92,8 @@ export interface ShiftRunnerOptions {
   baseBranch?: string;
   threadId?: string;
   workerTimeoutMs?: number;
+  providerProfile?: string;
+  inProcess?: boolean;
   effort?: string;
   model?: string;
   noPush?: boolean;
@@ -98,6 +102,8 @@ export interface ShiftRunnerOptions {
   resumeThreadId?: string;
   verifyMaxAttempts?: number;
   signal?: AbortSignal;
+  onHeartbeat?: (elapsedMs: number) => void;
+  heartbeatIntervalMs?: number;
   verifyCommand?: ShiftVerifyCommand;
   verifyFn?: ShiftVerifyFn;
   onStepCompleted?: (stepId: string, output: unknown) => Promise<void> | void;
@@ -272,10 +278,21 @@ function createDefaultWorker(options: ShiftRunnerOptions): AgentWorker {
   return new TirionWorker({
     access: TIRION_ACCESS_LEVELS.workspace,
     permissionMode: TIRION_PERMISSION_MODES.failOnAsk,
+    providerProfile: options.providerProfile,
+    inProcess: options.inProcess ?? true,
     effort: options.effort,
     model: options.model,
     env: buildWorkerEnv(process.env),
   });
+}
+
+async function checkRepoDirectoryExists(repoPath: string): Promise<boolean> {
+  try {
+    const info = await stat(repoPath);
+    return info.isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 async function ensureQueueAndLedger(options: ShiftRunnerOptions): Promise<{
@@ -381,14 +398,29 @@ function createShiftHooks(params: {
           "worker.apply",
           async () => {
             const prompt = buildFixPrompt(ctx.workItem, repoPath);
-            const workerResult = await worker.run({
-              workItem: ctx.workItem,
-              repoPath,
-              prompt,
-              timeoutMs: workerTimeoutMs,
-              signal: options.signal,
-              transcriptPath,
-            });
+            const workerStartedAt = Date.now();
+            const heartbeatTimer =
+              options.onHeartbeat !== undefined
+                ? setInterval(() => {
+                    options.onHeartbeat?.(Date.now() - workerStartedAt);
+                  }, Math.max(10, options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS))
+                : null;
+
+            let workerResult;
+            try {
+              workerResult = await worker.run({
+                workItem: ctx.workItem,
+                repoPath,
+                prompt,
+                timeoutMs: workerTimeoutMs,
+                signal: options.signal,
+                transcriptPath,
+              });
+            } finally {
+              if (heartbeatTimer !== null) {
+                clearInterval(heartbeatTimer);
+              }
+            }
 
             state.workerStatus = workerResult.status;
             state.workerExitCode = workerResult.exitCode;
@@ -654,7 +686,19 @@ function buildQueueMetadata(state: ShiftStepState, extra?: Record<string, unknow
 export async function runOneShiftItem(options: ShiftRunnerOptions): Promise<ShiftRunOneResult> {
   const repoPath = path.resolve(options.repoPath);
   const runsDir = path.resolve(options.runsDir);
+
+  if (!(await checkRepoDirectoryExists(repoPath))) {
+    return {
+      status: SHIFT_RUN_STATUSES.failed,
+      errorCode: "missing_repo",
+      error: `Target repository path does not exist or is not a directory: "${repoPath}".`,
+    };
+  }
+
   const { workQueue, ledger, checkpointSaver } = await ensureQueueAndLedger(options);
+  const git = options.git ?? new GitAdapter({ repoPath });
+  const prAdapter = options.prAdapter ?? new GitHubPrAdapter({ repoPath });
+  const worker = options.worker ?? createDefaultWorker(options);
 
   let threadId: string;
   let workItem: WorkItem;
@@ -679,6 +723,31 @@ export async function runOneShiftItem(options: ShiftRunnerOptions): Promise<Shif
     workItem = workQueue.getById(storedMeta.workItem.id) ?? storedMeta.workItem;
     isResume = true;
   } else {
+    const pendingItems = workQueue.list({ status: WORK_ITEM_STATUSES.pending });
+    if (pendingItems.length === 0) {
+      return { status: SHIFT_RUN_STATUSES.empty };
+    }
+
+    if (!(await git.isRepo())) {
+      return {
+        status: SHIFT_RUN_STATUSES.failed,
+        errorCode: GIT_ERROR_CODES.NOT_A_REPO,
+        error: `Target path "${repoPath}" is not a Git repository.`,
+      };
+    }
+
+    const currentBranch = await git.getCurrentBranch();
+    const onPendingWorkBranch = pendingItems.some(
+      (candidate) => buildBranchName(candidate) === currentBranch,
+    );
+    if (!onPendingWorkBranch && !(await git.isClean())) {
+      return {
+        status: SHIFT_RUN_STATUSES.failed,
+        errorCode: GIT_ERROR_CODES.DIRTY_WORKTREE,
+        error: `Working tree at "${repoPath}" has uncommitted changes on branch "${currentBranch}". Commit or stash changes before running ThirdShift.`,
+      };
+    }
+
     const claimed = await workQueue.claimNext();
     if (claimed === null) {
       return { status: SHIFT_RUN_STATUSES.empty };
@@ -686,10 +755,6 @@ export async function runOneShiftItem(options: ShiftRunnerOptions): Promise<Shif
     workItem = claimed;
     threadId = options.threadId ?? `shift-${workItem.id.slice(0, 12)}-${Date.now()}`;
   }
-
-  const git = options.git ?? new GitAdapter({ repoPath });
-  const prAdapter = options.prAdapter ?? new GitHubPrAdapter({ repoPath });
-  const worker = options.worker ?? createDefaultWorker(options);
 
   let lastErrorCode: string | undefined;
   let lastErrorMessage: string | undefined;
